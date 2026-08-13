@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from key_pool import KeyPool, _classify_error
 from logging_setup import get_logger
-from mcp_server import _client_for, _get_client, _norm_flag, _record, _run_with_retry, _usage_credits
+from mcp_server import _client_for, _get_client, _norm_chunks, _norm_flag, _record, _run_with_retry, _usage_credits
 from settings import get_settings
 
 _log = get_logger("tavily_proxy")
@@ -189,8 +189,14 @@ async def _read_body(request: Request) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _pick(body: dict, fields: tuple) -> dict:
-    """按白名单挑选字段；int/bool/枚举字符串做类型归一化。"""
+def _pick(body: dict, fields: tuple, chunks_range: tuple[int, int] = (1, 5)) -> dict:
+    """按白名单挑选字段；int/bool/枚举字符串做类型归一化。
+
+    chunks_range：chunks_per_source 的合法范围（search 为 1-3，extract/
+    crawl/map/research 为 1-5）。客户端传 float/字符串/越界值（0、10 等）
+    时直接透传会被官方 400（must be an integer between 1 and 5），这里统一
+    转 int 并钳制到范围内。
+    """
     out: dict = {}
     for k in fields:
         if k not in body or body[k] is None:
@@ -198,7 +204,10 @@ def _pick(body: dict, fields: tuple) -> dict:
         v = body[k]
         if k in ("max_results", "chunks_per_source", "max_depth", "max_pages",
                  "max_urls", "timeout", "max_sources", "max_subsources"):
-            out[k] = _as_int(v, 3 if k == "chunks_per_source" else 5)
+            if k == "chunks_per_source":
+                out[k] = _norm_chunks(v, *chunks_range)
+            else:
+                out[k] = _as_int(v, 5)
         elif k in ("include_images", "include_image_descriptions", "include_favicon",
                    "exact_match", "auto_parameters", "safe_search",
                    "include_subdomains"):
@@ -228,7 +237,7 @@ async def proxy_search(request: Request):
     query = body.get("query")
     if query is None or not str(query).strip():
         return _error(400, "Missing required parameter: query.")
-    kwargs = _pick(body, _SEARCH_FIELDS)
+    kwargs = _pick(body, _SEARCH_FIELDS, chunks_range=(1, 3))
     kwargs["include_usage"] = True
 
     def _do(client):

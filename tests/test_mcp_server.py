@@ -303,6 +303,63 @@ def test_norm_flag_enum_case_insensitive():
     assert mcp_server._norm_flag("Text") == "text"
 
 
+def test_norm_chunks_clamps_and_normalizes():
+    """chunks_per_source 归一化：转 int 并钳制到合法范围。"""
+    # 正常值原样保留
+    assert mcp_server._norm_chunks(3, 1, 5) == 3
+    assert mcp_server._norm_chunks(1, 1, 3) == 1
+    # float / 数字字符串归一化为 int
+    assert mcp_server._norm_chunks(3.0, 1, 5) == 3
+    assert mcp_server._norm_chunks("2", 1, 5) == 2
+    # 越界钳制（截图场景：客户端传非法值 → 官方 400「must be an integer between 1 and 5」）
+    assert mcp_server._norm_chunks(0, 1, 5) == 1
+    assert mcp_server._norm_chunks(10, 1, 5) == 5
+    assert mcp_server._norm_chunks(10, 1, 3) == 3  # search 上限 3
+    # 无法转换回退默认 3
+    assert mcp_server._norm_chunks("abc", 1, 5) == 3
+    assert mcp_server._norm_chunks(None, 1, 5) == 3
+
+
+def test_tavily_extract_clamps_chunks_per_source(monkeypatch):
+    """extract 的 chunks_per_source 越界时钳制到 1-5，不再触发官方 400。"""
+    captured = {}
+
+    class _C:
+        def extract(self, **kw):
+            captured.clear()
+            captured.update(kw)
+            return {"results": []}
+
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_C(), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    asyncio.run(mcp_server.tavily_extract(["https://a.com"], query="q", chunks_per_source=10))
+    assert captured.get("chunks_per_source") == 5
+    asyncio.run(mcp_server.tavily_extract(["https://a.com"], query="q", chunks_per_source=0))
+    assert captured.get("chunks_per_source") == 1
+    # 未传 query 时不携带 chunks_per_source
+    asyncio.run(mcp_server.tavily_extract(["https://a.com"]))
+    assert "chunks_per_source" not in captured
+
+
+def test_tavily_search_clamps_chunks_per_source(monkeypatch):
+    """search 的 chunks_per_source 钳制到 1-3（官方 search 上限 3）。"""
+    captured = {}
+
+    class _C:
+        def search(self, **kw):
+            captured.update(kw)
+            return {"query": kw["query"], "results": []}
+
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_C(), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    asyncio.run(mcp_server.tavily_search("q", chunks_per_source=8))
+    assert captured.get("chunks_per_source") == 3
+    asyncio.run(mcp_server.tavily_search("q", chunks_per_source=0))
+    assert captured.get("chunks_per_source") == 1
+    asyncio.run(mcp_server.tavily_search("q", chunks_per_source="2"))
+    assert captured.get("chunks_per_source") == 2
+
+
 def test_tavily_search_normalizes_include_answer(monkeypatch):
     captured = {}
 

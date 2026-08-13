@@ -5,6 +5,12 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.14.3] - 2026-08-13
+
+### Fixed
+
+- **`chunks_per_source` 参数归一化**：MCP（search/extract/crawl）与 REST 代理入口统一对 `chunks_per_source` 做类型归一化与范围钳制——转 int（float / 数字字符串均可），search 钳制 1–3、extract/crawl 钳制 1–5，无法转换回退默认 3。此前客户端传 float / 字符串 / 越界值（0、10 等）会直接透传官方 API 触发 400「chunks_per_source must be an integer between 1 and 5」，被面板标记为客户端参数错误；新增 `_norm_chunks` 与 6 个单元测试。
+
 ## [0.14.2] - 2026-08-12
 
 ### Fixed

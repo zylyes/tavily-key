@@ -328,6 +328,21 @@ def _norm_flag(v: Any) -> Any:
     return v
 
 
+def _norm_chunks(v: Any, lo: int = 1, hi: int = 5) -> int:
+    """归一化 chunks_per_source 参数：转 int 并钳制到 [lo, hi]。
+
+    MCP 客户端常传 float（3.0）/数字字符串（"3"）/越界值（0、10）等，
+    直接透传官方 API 会 400「chunks_per_source must be an integer between
+    1 and 5」，被面板标记为客户端参数错误。这里统一转 int 并钳制到合法
+    范围（无法转换时回退默认值 3），防御式处理所有异常输入。
+    """
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return 3  # 无法转换：回退默认值
+    return max(lo, min(hi, n))
+
+
 _COUNTRY_RE = re.compile(r"^[A-Za-z]{2}$")
 
 
@@ -530,6 +545,10 @@ async def tavily_search(
     if country:
         kwargs["country"] = country
     kwargs = _tool_kwargs(tavily_search, kwargs)
+    # chunks_per_source 归一化：客户端传 float/字符串/越界值时钳制到合法
+    # 范围（search 为 1-3），避免透传官方 400「must be an integer between 1 and 5」。
+    if kwargs.get("chunks_per_source") is not None:
+        kwargs["chunks_per_source"] = _norm_chunks(kwargs["chunks_per_source"], 1, 3)
     # country 前置校验：非法值（非两位 ISO 代码）直接返回友好错误，避免每次
     # 发请求到 API 才被 400 拒绝，也避免把模糊英文错误抛给客户端。
     if kwargs.get("country"):
@@ -585,6 +604,10 @@ async def tavily_extract(
     if timeout:
         kwargs["timeout"] = timeout
     kwargs = _tool_kwargs(tavily_extract, kwargs)
+    # chunks_per_source 归一化：extract 合法范围 1-5（需配合 query），
+    # 钳制后避免透传官方 400（截图场景：客户端传非法值被标记为客户端参数错误）。
+    if kwargs.get("chunks_per_source") is not None:
+        kwargs["chunks_per_source"] = _norm_chunks(kwargs["chunks_per_source"], 1, 5)
     # 官方 extract 默认超时 30s（SDK timeout=30，不分 extract_depth）。
     # basic 若按 10s 常被慢页面触发「Request timed out after 10.0 seconds」
     # 超时失败，故统一按官方默认 30s（用户显式传参 / mcp_default_parameters 注入优先）
@@ -668,6 +691,9 @@ async def tavily_crawl(
     if timeout:
         kwargs["timeout"] = timeout
     kwargs = _tool_kwargs(tavily_crawl, kwargs)
+    # chunks_per_source 归一化：crawl 合法范围 1-5（需配合 instructions）。
+    if kwargs.get("chunks_per_source") is not None:
+        kwargs["chunks_per_source"] = _norm_chunks(kwargs["chunks_per_source"], 1, 5)
 
     def _do(client: TavilyClient):
         return client.crawl(**kwargs)

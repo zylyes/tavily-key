@@ -172,6 +172,22 @@ def test_search_type_normalization(proxy_env):
     assert last["include_images"] is True
 
 
+def test_search_clamps_chunks_per_source(proxy_env):
+    """search 的 chunks_per_source 越界钳制到 1-3（官方 search 上限 3）。"""
+    _client().post("/search", json={"query": "q", "chunks_per_source": 10})
+    assert proxy_env["client"].last["chunks_per_source"] == 3
+    _client().post("/search", json={"query": "q", "chunks_per_source": 0})
+    assert proxy_env["client"].last["chunks_per_source"] == 1
+
+
+def test_extract_clamps_chunks_per_source(proxy_env):
+    """extract 的 chunks_per_source 越界钳制到 1-5，避免透传官方 400。"""
+    _client().post("/extract", json={"urls": ["https://example.com"], "chunks_per_source": 10})
+    assert proxy_env["client"].last["chunks_per_source"] == 5
+    _client().post("/extract", json={"urls": ["https://example.com"], "chunks_per_source": 0})
+    assert proxy_env["client"].last["chunks_per_source"] == 1
+
+
 # ── 错误映射 ───────────────────────────────────────────────────
 def _set_retry_error(monkeypatch, payload: dict):
     monkeypatch.setattr(
