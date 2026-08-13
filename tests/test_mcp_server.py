@@ -54,6 +54,18 @@ def test_is_client_error():
     assert mcp_server._is_client_error(Exception("Unauthorized: invalid api key")) is False
 
 
+def test_is_dns_error():
+    """DNS 解析失败判定：消息含 getaddrinfo/name resolution 等即识别。"""
+    assert mcp_server._is_dns_error(Exception("getaddrinfo failed for api.tavily.com")) is True
+    assert mcp_server._is_dns_error(Exception("All connection attempts failed: Name resolution failed")) is True
+    assert mcp_server._is_dns_error(Exception("temporary failure in name resolution")) is True
+    assert mcp_server._is_dns_error(Exception("[Errno -2] Name or service not known")) is True
+    # 非 DNS 错误不误判
+    assert mcp_server._is_dns_error(Exception("432 plan limit exceeded")) is False
+    assert mcp_server._is_dns_error(Exception("request timed out")) is False
+    assert mcp_server._is_dns_error(Exception("429 Too Many Requests")) is False
+
+
 def test_bearer_auth_disabled_when_no_token():
     app = mcp_server._wrap_bearer_auth(_inner_app(), "")
     client = TestClient(app)
@@ -724,6 +736,50 @@ def test_run_with_retry_error_includes_retry_after(monkeypatch):
     assert state["calls"] == 3
     assert out.get("error")
     assert out.get("retry_after") == 10.0
+
+
+def test_run_with_retry_dns_error_retries_same_key(monkeypatch):
+    """DNS 解析失败（瞬时抖动）：不换 key，短暂退避后同 key 重试直至成功。"""
+    state = {"calls": 0, "sleeps": []}
+    client_calls = {"n": 0}
+
+    class _C:
+        def search(self, **kw):
+            state["calls"] += 1
+            if state["calls"] == 1:
+                raise Exception("All connection attempts failed: getaddrinfo failed for api.tavily.com")
+            return {"results": [{"title": "t", "url": "u", "content": "c"}]}
+
+    def fake_get_client(*a, **k):
+        client_calls["n"] += 1
+        return _C(), "tvly-***"
+
+    monkeypatch.setattr(mcp_server, "_get_client", fake_get_client)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    monkeypatch.setattr(mcp_server.time, "sleep", lambda s: state["sleeps"].append(s))
+    out = json.loads(mcp_server._run_with_retry("search", lambda c: c.search(query="q")))
+    assert state["calls"] == 2
+    assert state["sleeps"] == [1.0]
+    assert client_calls["n"] == 1  # 不换 key（域名相同，换 key 无意义）
+    assert out["results"][0]["title"] == "t"
+
+
+def test_run_with_retry_dns_error_exhausts_retries(monkeypatch):
+    """DNS 持续失败：同 key 退避重试 2 次后最终返回错误（合计尝试 3 次）。"""
+    state = {"calls": 0, "sleeps": []}
+
+    class _C:
+        def search(self, **kw):
+            state["calls"] += 1
+            raise Exception("getaddrinfo failed")
+
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_C(), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    monkeypatch.setattr(mcp_server.time, "sleep", lambda s: state["sleeps"].append(s))
+    out = json.loads(mcp_server._run_with_retry("search", lambda c: c.search(query="q")))
+    assert state["calls"] == 3
+    assert state["sleeps"] == [1.0, 1.0]
+    assert "getaddrinfo failed" in out.get("error", "")
 
 
 # ── P0-5：mcp_human_id 接线 ────────────────────────────────────

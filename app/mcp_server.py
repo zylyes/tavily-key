@@ -145,6 +145,20 @@ def _key_strategy() -> str:
 _REQUEST_TIMEOUT = 60.0
 # 429 retry-after 低于此值则同 key 等待重试（避免白白消耗别的 key 限流预算）
 _RETRY_AFTER_SAME_KEY_MAX = 5.0
+# DNS 解析失败（getaddrinfo failed / Name resolution failed）多为瞬时网络抖动
+# （DNS 服务器超时、VPN/代理切换节点、hosts 工具更新），秒级自愈。此类错误与
+# Key 无关——域名相同，换 key 无意义——短暂退避后同 key 重试即可扛过抖动。
+_DNS_RETRY_DELAY = 1.0  # 秒：每次 DNS 重试前的退避时间
+_DNS_RETRY_MAX = 2      # 最多同 key 重试次数（合计尝试 _DNS_RETRY_MAX + 1 次）
+
+_DNS_ERROR_HINTS = (
+    "getaddrinfo",
+    "name resolution",
+    "name or service not known",
+    "nodename nor servname",
+    "temporary failure in name resolution",
+    "gaierror",
+)
 
 # MCP 进程级会话 ID：进程启动时自动生成一次，经 SDK 原生 session_id 参数转发
 # X-Session-Id 头（对齐官方 tavily-mcp 的 per-process session 行为）。同一进程内
@@ -260,6 +274,17 @@ def _is_client_error(e: Exception) -> bool:
     return "400 bad request" in s or "http 400" in s or "bad request" in s
 
 
+def _is_dns_error(e: Exception) -> bool:
+    """是否为 DNS 解析失败（域名无法解析，如 getaddrinfo failed）。
+
+    httpx/requests 会把底层 socket.gaierror 包装成 ConnectError 等异常，异常
+    类型不稳定，用消息字符串判定更可靠。瞬时 DNS 抖动时短暂重试即可恢复，
+    与 Key 无关（换 key 无效，域名相同）。
+    """
+    s = str(e).lower()
+    return any(h in s for h in _DNS_ERROR_HINTS)
+
+
 def _usage_credits(resp: Any) -> tuple[int, bool]:
     """从响应中提取消耗积分，返回 (credits, has_usage)。
 
@@ -367,6 +392,7 @@ def _run_with_retry(endpoint: str, fn, on_success: Callable[[str, Any], None] | 
             return json.dumps({"error": str(e)}, ensure_ascii=False)
         t0 = time.time()
         same_key_waits = 0
+        dns_retries = 0
         while True:
             try:
                 resp = fn(client)
@@ -399,6 +425,14 @@ def _run_with_retry(endpoint: str, fn, on_success: Callable[[str, Any], None] | 
                         continue
                     if attempt < 2:
                         break  # 长等待：切换其他 key 重试
+                if cat == "other" and _is_dns_error(e) and dns_retries < _DNS_RETRY_MAX:
+                    # 瞬时 DNS 解析失败（getaddrinfo 等）：域名相同换 key 无意义，
+                    # 短暂退避后同 key 重试（hosts/DNS 缓存秒级恢复后即可成功）
+                    _log.info("%s DNS 解析失败(%s)，%.1fs 后同 key 重试: %s",
+                              endpoint, masked, _DNS_RETRY_DELAY, err[:200])
+                    time.sleep(_DNS_RETRY_DELAY)
+                    dns_retries += 1
+                    continue
                 if cat in ("quota", "auth") and attempt < 2:
                     break  # 换 key 重试
                 payload = {"error": err, "key_used": masked}

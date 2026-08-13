@@ -5,6 +5,12 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.14.2] - 2026-08-12
+
+### Fixed
+
+- **瞬时 DNS 解析失败自动重试**：请求遇 `getaddrinfo failed` / `Name resolution failed` 等 DNS 解析错误时不再直接失败——这类瞬时网络抖动（DNS 服务器超时、VPN/代理切换节点、hosts 工具更新）秒级自愈且与 Key 无关（域名相同，换 key 无意义），现短暂退避 1s 后同 key 重试最多 2 次；新增 `_is_dns_error` 识别与 3 个单元测试。
+
 ## [0.14.1] - 2026-08-09
 
 ### Fixed
