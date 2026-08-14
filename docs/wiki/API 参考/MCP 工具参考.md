@@ -35,7 +35,7 @@ MCP Server 的进程名为 **Tavily Web Search**，注册时附带服务说明�
 
 ### stdio（本地进程，默认）
 
-FastMCP 默认使用 stdio 传输。AI 客户端将服务配置为本地命令，由客户端拉起进程：
+FastMCP SDK 默认使用 stdio 传输；本软件默认 `mcp_transport` 为 `streamable-http`（网络模式），stdio 需在配置中显式指定。AI 客户端将服务配置为本地命令，由客户端拉起进程：
 
 ```json
 {

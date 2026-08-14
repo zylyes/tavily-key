@@ -95,6 +95,7 @@ async def auth_middleware(request: Request, call_next):
 | `/api/keys/remove` | POST | 按脱敏值删除 Key | Body：`{"masked": "tvly-...****"}` | 无 |
 | `/api/keys/deactivate` | POST | 停用某个 Key | Body：`{"masked": "...", "reason": "manual"}`，`reason` 可选，默认 `"manual"` | 无 |
 | `/api/keys/activate` | POST | 重新启用某个 Key | Body：`{"masked": "..."}` | 无 |
+| `/api/keys/update` | POST | 更新 Key 的别名 / 分组 | Body：`{"masked": "...", "alias": "生产", "group_name": "prod"}`；`alias`/`group_name` 缺省或 `null` 表示不修改，空字符串表示清空 | 无 |
 | `/api/health` | POST | 检查池内所有 Key 的健康状态 | 无 | 无 |
 | `/api/health/one` | POST | 检查单个 Key 的健康状态（供面板逐个进度展示） | Body：`{"masked": "..."}`（可选，留空则返回空结果） | 无 |
 | `/api/keys/anomalies` | GET | 结合本地调用记录与官方用量，识别异常 Key（泄露/耗尽/高错误率/静默/慢） | 无 | 无 |
@@ -156,13 +157,15 @@ CSV 导出列：`time`、`key_masked`、`endpoint`、`success`、`credits`、`la
 ## 用量统计
 
 路由模块：[file://app/routes/usage.py](file://app/routes/usage.py)  
-覆盖端点：`/api/usage/aggregate`、`/api/usage/trend`、`/api/projects`。
+覆盖端点：`/api/usage/aggregate`、`/api/usage/trend`、`/api/projects`、`/api/projects/budgets`。
 
 | 路径 | 方法 | 功能 | 关键参数与默认值 | 权限 |
 |---|---|---|---|---|
-| `/api/usage/aggregate` | GET | 全池聚合容量：剩余总积分、已用总积分、可用 key 数 | 无 | 无 |
+| `/api/usage/aggregate` | GET | 全池聚合容量（各账号之和）：剩余总积分、已用总积分、可用 key 数 | 无 | 无 |
 | `/api/usage/trend` | GET | 按天聚合用量趋势（本地时区），可按来源/项目筛选 | 查询参数：`days=7`（范围 1–90）、`source=""`、`project=""` | 无 |
 | `/api/projects` | GET | 请求日志中出现过的项目 ID 列表（供下拉筛选） | 无 | 无 |
+| `/api/projects/budgets` | GET | 项目预算配置与当前用量状态（各项目是否超限）；未配置预算的项目不返回 | 无 | 无 |
+| `/api/projects/budgets` | POST | 覆盖保存项目预算配置 | Body：`{"budgets": {"demo": {"rpm": 10, "daily_credits": 500}}}`；传 `{}` 清除全部 | 无 |
 
 ### 示例
 

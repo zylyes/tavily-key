@@ -173,6 +173,8 @@ export interface ApiKeyInfo {
   plan_limit: number
   research_usage: number
   usage_synced_at: number     // unix 秒，0 = 未同步
+  alias: string               // 别名（P1-4，用户自定义标签）
+  group_name: string          // 分组（P1-4，用户自定义标签）
 }
 
 /** request_log 行（SQLite 返回 success 为 0/1） */
@@ -418,6 +420,17 @@ export const activateKey = (masked: string) =>
 export const deactivateKey = (masked: string, reason = 'manual') =>
   request<{ ok: true }>('/api/keys/deactivate', jsonInit('POST', { masked, reason }))
 
+/** POST /api/keys/update，body {masked, alias?, group_name?}（None/缺省=不修改） */
+export const updateKey = (masked: string, alias?: string | null, groupName?: string | null) =>
+  request<{ ok: true; key: { masked: string; alias: string; group_name: string } }>(
+    '/api/keys/update',
+    jsonInit('POST', {
+      masked,
+      ...(alias !== undefined && alias !== null ? { alias } : {}),
+      ...(groupName !== undefined && groupName !== null ? { group_name: groupName } : {}),
+    }),
+  )
+
 // ── 健康检查 ───────────────────────────────────────────────
 /** POST /api/health —— 全量并发探测（较慢，逐个进度请用 healthCheckOne） */
 export const healthCheckAll = () =>
@@ -445,6 +458,27 @@ export const getUsageTrend = (days = 7, source = '', project = '') =>
 /** GET /api/projects —— 请求日志中出现过的项目 ID（面板筛选下拉） */
 export const getProjects = () =>
   request<{ ok: true; projects: string[] }>('/api/projects')
+
+/** key_pool.project_budgets_status 元素（config.project_budgets 各项目状态） */
+export interface ProjectBudgetStatus {
+  project_id: string
+  rpm: number
+  daily_credits: number
+  usage_rpm: number
+  usage_daily_credits: number
+  over_limit: boolean
+}
+
+/** GET /api/projects/budgets —— 项目预算配置与当前用量状态 */
+export const getProjectBudgets = () =>
+  request<{ ok: true; budgets: ProjectBudgetStatus[] }>('/api/projects/budgets')
+
+/** POST /api/projects/budgets —— 覆盖保存项目预算（空对象 = 清除全部） */
+export const setProjectBudgets = (budgets: Record<string, { rpm?: number; daily_credits?: number }>) =>
+  request<{ ok: true; project_budgets: Record<string, { rpm: number; daily_credits: number }> }>(
+    '/api/projects/budgets',
+    jsonInit('POST', { budgets }),
+  )
 
 /** POST /api/keys/usage-sync —— 同步所有 active key 官方用量（较慢） */
 export const syncUsageAll = () =>

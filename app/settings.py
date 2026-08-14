@@ -33,7 +33,7 @@ DEFAULTS: dict = {
     "theme_mode": "system",     # 界面颜色模式: system | light | dark（WebView 开屏背景据此调整）
     # ── MCP 服务（供 AI Agent 调用）──────────────────────────
     "mcp_auto_start": False,  # 软件启动时是否自动启动 MCP 服务
-    "mcp_transport": "sse",   # 传输方式: stdio | sse | streamable-http
+    "mcp_transport": "streamable-http",  # 传输方式: stdio | sse | streamable-http（默认 streamable-http；sse 官方已 Deprecated，仍兼容）
     "mcp_host": "0.0.0.0",    # MCP 监听地址（0.0.0.0 = 局域网可用）
     "mcp_port": 8001,         # MCP 监听端口
     "mcp_token": "",          # MCP 服务访问令牌（非空时要求 Authorization: Bearer <token>，留空不鉴权）
@@ -58,7 +58,9 @@ DEFAULTS: dict = {
         "service_status": 1,  # MCP / 搜索代理服务状态缓存
     },
     # ── 异常识别阈值 ──────────────────────────────────────────
-    "anomaly_thresholds": {},    # error_rate / leak_diff_credits / stale_days / slow_ratio
+    "anomaly_thresholds": {},    # error_rate / leak_diff_credits / stale_days / slow_ratio / budget_warning_pct / budget_critical_pct
+    # ── per-project 本地预算（project_id → {"rpm": int, "daily_credits": int}，空 = 不限制）──
+    "project_budgets": {},
     "log_retention_days": 90,    # request_log 保留天数（0 = 不清理，防无界增长）
     # ── 日志治理（长驻进程日志轮转，防无限膨胀）──────────────
     "log_max_bytes": 5242880,    # 单个日志文件大小上限（字节，5MB；0 = 不轮转）
@@ -196,7 +198,7 @@ _STR_FIELDS = (
     "notify_webhook", "proxy_host", "proxy_token", "update_repo", "update_check_interval_unit",
 )
 # 以 JSON 对象存储的字段：接受 dict 或 JSON 字符串
-_DICT_FIELDS = ("anomaly_thresholds", "mcp_default_parameters", "cache_ttls", "endpoint_rpm")
+_DICT_FIELDS = ("anomaly_thresholds", "mcp_default_parameters", "cache_ttls", "endpoint_rpm", "project_budgets")
 _FLOAT_FIELDS = ("rate_limit_max_wait",)
 
 
@@ -305,7 +307,7 @@ def mcp_urls(cfg: dict | None = None) -> dict:
       - local          : 127.0.0.1（仅本机，不依赖网络）
     """
     cfg = cfg or get_settings()
-    transport = (cfg.get("mcp_transport") or "sse").strip().lower()
+    transport = (cfg.get("mcp_transport") or "streamable-http").strip().lower()
     if transport == "stdio":
         return {}
     port = int(cfg.get("mcp_port", 8001))
@@ -343,7 +345,7 @@ def public_url(cfg: dict | None = None) -> str:
 def mcp_url(cfg: dict | None = None) -> str:
     """根据配置推导 MCP 服务对外地址（sse/streamable-http 网络模式下可用）。"""
     cfg = cfg or get_settings()
-    transport = (cfg.get("mcp_transport") or "sse").strip().lower()
+    transport = (cfg.get("mcp_transport") or "streamable-http").strip().lower()
     if transport == "stdio":
         return ""
     host = _display_host(cfg.get("mcp_host", "0.0.0.0"))
@@ -355,7 +357,7 @@ def mcp_url(cfg: dict | None = None) -> str:
 def mcp_is_network(cfg: dict | None = None) -> bool:
     """MCP 是否为网络服务（可被面板启停、局域网访问）；stdio 为客户端直连模式。"""
     cfg = cfg or get_settings()
-    return (cfg.get("mcp_transport") or "sse").strip().lower() != "stdio"
+    return (cfg.get("mcp_transport") or "streamable-http").strip().lower() != "stdio"
 
 
 # 各缓存 TTL 默认值（秒）；配置 cache_ttls 可覆盖，0 = 关闭对应缓存

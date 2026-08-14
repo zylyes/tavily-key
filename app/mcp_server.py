@@ -15,10 +15,13 @@ from collections.abc import Callable
 from typing import Any
 
 import anyio
-from key_pool import KeyPool, _classify_error
+from cache import TTLCache
+from key_pool import DEFAULT_RATE_COOLDOWN, KeyPool, RateLimitedError, _classify_error
 from logging_setup import get_logger
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 from paths import runtime_dir
+from research_store import ResearchStore
 from settings import get_settings, get_settings_fresh
 from tavily import BadRequestError, TavilyClient
 
@@ -28,104 +31,70 @@ mcp = FastMCP("Tavily Web Search", instructions="Use this server to search the w
 
 pool = KeyPool()
 
+# research 运行时数据存储（SQLite，与 key_pool 同一 tavily_keys.db）：request_id→
+# 提交 key 映射与终态任务摘要。旧 research_keys.json / research_tasks_cache.json
+# 在其初始化时自动导入并改名备份（见 research_store._migrate_legacy_json）。
+research_store = ResearchStore()
+
+
+class ResearchKeyUnavailableError(RuntimeError):
+    """research 任务提交时使用的 key 已不可用（停用/耗尽/删除）。
+
+    任务按 key 隔离，原 key 不可用即无法查询；request_id 仍保留在存储中。
+    不回退池轮询（用其他 key 查询必 404，纯死路）。
+    """
+
+
+class ResearchTaskNotFoundError(RuntimeError):
+    """未找到 request_id 的提交记录（映射缺失/已过期清理）。
+
+    无法确定查询用 key（任务按 key 隔离），明确报错而非回退池轮询。
+    """
+
 # request_id → 提交 research 时使用的 masked key 与提交参数。Tavily research 任务
 # 按 key 隔离，tavily_research_status 若用轮询到的其他 key 查询会返回 404，因此
 # 记录映射，status 查询时优先使用同一 key。值结构 {"masked": str, "params": dict}
 # （params 保存提交参数，供面板「重试失败任务」复用）。
-# 映射持久化到 data/research_keys.json：服务器重启后仍可查询未完成任务。
+# 持久化已迁 SQLite（research_store，与 key_pool 同一 tavily_keys.db）：无 1000 条
+# 上限；旧 research_keys.json 在 research_store 初始化时自动导入并改名备份。
+# 本进程写入时同步更新内存缓存；代理进程（tavily_proxy）提交的映射经
+# _load_research_keys 周期从 SQLite 全量加载（覆盖式：SQLite 为权威存储）。
 _research_keys: dict[str, dict] = {}
 _research_keys_lock = threading.Lock()
+# 旧 JSON 文件路径：代码已不再读写（SQLite 为唯一存储），保留常量供迁移说明与
+# 测试路径隔离（迁移来源见 research_store._LEGACY_KEYS_PATH）。
 _RESEARCH_KEYS_PATH = runtime_dir() / "research_keys.json"
 
 
 def _load_research_keys() -> None:
-    """从磁盘加载 request_id→提交信息映射（服务器重启后异步任务仍可查询）。
+    """从 SQLite 全量加载 request_id→提交信息映射到内存缓存。
 
-    utf-8-sig：兼容带 BOM 的 UTF-8（某些编辑器/工具会写 BOM，若按纯 utf-8
-    解析 json 会抛异常导致整份映射静默回退为空，任务看板/status 将找不到 key）。
-    兼容旧格式：历史文件值为纯 masked 字符串 → 归一为 {"masked", "params": {}}。
+    进程启动（本模块 import）与代理跨进程刷新（tavily_proxy._refresh_research_keys）
+    时调用。映射只增不减，覆盖式加载安全。
     """
     global _research_keys
     try:
-        if _RESEARCH_KEYS_PATH.exists():
-            data = json.loads(_RESEARCH_KEYS_PATH.read_text(encoding="utf-8-sig"))
-            if isinstance(data, dict):
-                loaded: dict[str, dict] = {}
-                for k, v in data.items():
-                    k = str(k)
-                    if isinstance(v, dict) and "masked" in v:
-                        loaded[k] = {
-                            "masked": str(v["masked"]),
-                            "params": v.get("params") or {},
-                        }
-                    else:
-                        # 旧格式：request_id → masked 字符串
-                        loaded[k] = {"masked": str(v), "params": {}}
-                _research_keys = loaded
+        loaded: dict[str, dict] = {}
+        for rid, entry in research_store.all_research_keys():
+            loaded[rid] = entry
+        with _research_keys_lock:
+            _research_keys = loaded
     except Exception:  # noqa: BLE001
-        _research_keys = {}
+        _log.warning("research 映射从 SQLite 加载失败，保留现有内存缓存")
 
 
 def _save_research_key(request_id: str, masked: str, params: dict | None = None) -> None:
     """记录 request_id→提交信息映射（含提交参数，供看板重试）。
 
-    内存立即生效，磁盘延迟合并写。值结构 {"masked", "params"}：params 保存
-    research 提交参数（input/model/高级参数），失败任务可一键复用原参数重试。
+    内存缓存立即生效；同步写入 SQLite（提交为低频操作，无需延迟合并写盘；
+    无 1000 条上限，超龄任务映射永久保留可查询）。
     """
-    global _research_keys
     with _research_keys_lock:
         _research_keys[request_id] = {"masked": masked, "params": params or {}}
-        if len(_research_keys) > 1000:
-            dropped = len(_research_keys) - 1000
-            _research_keys = dict(list(_research_keys.items())[-1000:])
-            _log.warning(
-                "research_keys 映射超上限，裁剪最旧 %d 条（现 %d 条），"
-                "超龄 research 任务 status 将回退轮询", dropped, len(_research_keys)
-            )
-    _schedule_research_key_save()
-
-
-# ── research_keys 延迟合并写盘 ────────────────────────────────
-# _save_research_key 内存更新后调度后台写盘；同一时刻最多一个写盘线程
-# （幂等调度），窗口内新修改会触发下一轮写盘，最终一致。
-_SAVE_DEBOUNCE = 1.0       # 秒：合并窗口（窗口内多次修改合并为一次落盘）
-_save_pending = False
-_save_lock = threading.Lock()
-
-
-def _flush_research_keys() -> None:
-    """立即把当前 research_keys 映射写盘（供测试 / 退出兜底调用）。"""
     try:
-        with _research_keys_lock:
-            data = dict(_research_keys)
-        _RESEARCH_KEYS_PATH.write_text(
-            json.dumps(data, ensure_ascii=False), encoding="utf-8"
-        )
+        research_store.save_research_key(request_id, masked, params)
     except Exception:  # noqa: BLE001
-        pass
-
-
-def _schedule_research_key_save() -> None:
-    """调度延迟合并写盘（幂等：已有挂起的写盘则不再重复调度）。"""
-    global _save_pending
-    with _save_lock:
-        if _save_pending:
-            return
-        _save_pending = True
-
-    def _worker():
-        global _save_pending
-        while True:
-            time.sleep(_SAVE_DEBOUNCE)
-            # 先释放 pending：写盘窗口内若有新修改会触发下一轮循环，保证最终一致
-            with _save_lock:
-                _save_pending = False
-            _flush_research_keys()
-            with _save_lock:
-                if not _save_pending:
-                    break
-
-    threading.Thread(target=_worker, daemon=True, name="research-keys-save").start()
+        _log.warning("research 映射写 SQLite 失败 request_id=%s", request_id)
 
 
 _load_research_keys()
@@ -214,49 +183,62 @@ def _retry_after(e: Exception) -> float | None:
         return None
 
 
-def _client_for(raw_key: str) -> TavilyClient:
+def _client_for(raw_key: str, project_id: str | None = None) -> TavilyClient:
     """构造 TavilyClient：注入默认超时、429 retry-after 提取、会话归属头。
 
     mcp_human_id / mcp_project_id 配置（可选）通过 SDK 原生参数转发
     X-Human-Id / X-Project-ID 头；session_id 为进程启动时自动生成的会话 ID
     （对齐官方 tavily-mcp 的 per-process session），转发 X-Session-Id 头，
     便于 Tavily 侧按会话聚合分析。
+
+    project_id（P1-3 口径统一）：None=未显式指定，注入配置 mcp_project_id
+    （MCP 路径，未配置则不注入）；显式传入以传入值为准——代理路径显式传 ""
+    时不注入 X-Project-ID（本地记账 project_id="" ↔ 官方无 project，口径一致，
+    保留「代理请求不归属 MCP 项目配置」的既有设计意图）。
     """
     cfg = get_settings_fresh()
+    if project_id is None:
+        # MCP 路径：注入配置的 mcp_project_id（未配置则为 None 不注入）
+        project_id = cfg.get("mcp_project_id") or None
+    else:
+        # 显式传入（代理路径传 ""）：空串归一为 None → 不注入 X-Project-ID
+        project_id = project_id or None
     client = TavilyClient(
         raw_key,
         session_id=_SESSION_ID,
         human_id=(cfg.get("mcp_human_id") or None),
-        project_id=(cfg.get("mcp_project_id") or None),
+        project_id=project_id,
     )
     _apply_default_timeout(client)
     _patch_error_headers(client)
     return client
 
 
-def _get_client(endpoint: str = "search") -> tuple[TavilyClient, str]:
+def _get_client(endpoint: str = "search", project_id: str | None = None) -> tuple[TavilyClient, str]:
     """取一个可用 key（未耗尽、未超限流，按 endpoint 独立限流桶）；全部受限时内部短暂等待。
 
     endpoint：'search'/'extract'/'crawl'/'map'/'research'。research「创建任务」走
     独立的 20 RPM 桶（官方按 key 独立）；research 状态轮询/看板查询走默认桶。
+    project_id：透传给 _client_for（None=注入配置，代理显式传 ""=不注入）。
     """
     result = pool.next_available_key(endpoint)
     if result is None:
         raise RuntimeError("No active API keys in pool. Add keys via CLI or dashboard.")
     raw, masked = result
-    return _client_for(raw), masked
+    return _client_for(raw, project_id), masked
 
 
 def _record(masked: str, endpoint: str, start: float, success: bool,
             credits: int = 0, error_msg: str = "", request_id: str = "",
             usage_source: str = "", is_client_error: bool = False,
-            source: str = "mcp", project_id: str | None = None):
+            source: str = "mcp", project_id: str | None = None,
+            retry_after: float | None = None):
     if project_id is None:
         # MCP 请求默认归属 mcp_project_id 配置值（代理等非 MCP 来源显式传空）
         project_id = (get_settings_fresh().get("mcp_project_id") or "")
     latency = (time.time() - start) * 1000
     pool.record_request(masked, endpoint, latency, success, credits, error_msg, request_id, usage_source,
-                        1 if is_client_error else 0, source, project_id)
+                        1 if is_client_error else 0, source, project_id, retry_after)
 
 
 def _is_client_error(e: Exception) -> bool:
@@ -389,8 +371,9 @@ def _run_with_retry(endpoint: str, fn, on_success: Callable[[str, Any], None] | 
 
     - 记录成功/失败（含 request_id）。
     - quota(额度耗尽)/auth(认证失效) 类错误自动切换其他 key 重试（最多 2 次）。
-    - 429 带 retry-after 头：< 5s 同 key 等待后重试（不换 key，避免白白消耗别的
-      key 限流预算）；>= 5s 切换其他 key 重试。
+    - 429：retry-after < 5s 同 key 等待后重试（不换 key，避免白白消耗别的
+      key 限流预算）；>= 5s（或无 Retry-After 头时按保守默认冷却）切换其他 key
+      重试；全池限流（RateLimitedError）返回 429 语义错误 + retry_after。
     - on_success：成功后回调 (masked, resp)（代理提交 research 时用于固定
       request_id→key 映射——research 任务按 key 隔离，状态查询须用同一 key）。
     - source：请求来源标记（mcp 默认 / proxy），写入 request_log 便于筛选。
@@ -398,11 +381,30 @@ def _run_with_retry(endpoint: str, fn, on_success: Callable[[str, Any], None] | 
     """
     if project_id is None:
         project_id = (get_settings_fresh().get("mcp_project_id") or "")
+    # P1-3：项目预算检查（本地配额模型，纯只读 check_project_budget）。
+    # MCP 工具请求归属 mcp_project_id 配置；project_id 为空（未配置/代理
+    # 请求）跳过。拒绝时不取 key、不发请求、不记账（check 只读不写
+    # request_log——被拒绝的请求不产生官方消耗，也不应计入 rpm 窗口
+    # 造成自我强化）。
+    # 缓存命中路径在 _run_with_retry 之前返回，天然不受预算拦截：命中
+    # 未调官方 API（不记账、不消耗预算），按「命中不记账」语义不应被拒。
+    if project_id:
+        reason = pool.check_project_budget(project_id)
+        if reason:
+            _log.warning("项目 %s 预算拒绝: %s", project_id, reason)
+            return json.dumps({"error": reason}, ensure_ascii=False)
     last_err = ""
     last_retry_after: float | None = None
     for attempt in range(3):
         try:
-            client, masked = _get_client(endpoint)
+            client, masked = _get_client(endpoint, project_id)
+        except RateLimitedError as e:
+            # 全池限流/冷却：不消费令牌强发，返回 429 语义错误 + Retry-After，
+            # 供代理映射 Retry-After 头让客户端退避
+            return json.dumps({
+                "error": str(e),
+                "retry_after": round(e.retry_after, 1),
+            }, ensure_ascii=False)
         except RuntimeError as e:
             return json.dumps({"error": str(e)}, ensure_ascii=False)
         t0 = time.time()
@@ -424,22 +426,35 @@ def _run_with_retry(endpoint: str, fn, on_success: Callable[[str, Any], None] | 
                 return json.dumps(resp, ensure_ascii=False, indent=2)
             except Exception as e:  # noqa: BLE001
                 err = str(e)
+                cat = _classify_error(err, e)
+                if cat == "rate" and _classify_error(err) != "rate":
+                    # SDK 429 异常（UsageLimitExceededError）的 detail 文案由官方
+                    # 响应决定，可能不含 '429'/'rate limit' 关键词（如 'usage
+                    # limit exceeded'），仅按字符串会误归 quota → mark_exhausted
+                    # 移出轮询。类型判定为 rate 时归一消息，保证
+                    # record_request/request_log 的字符串分类一致。
+                    err = f"{err} (HTTP 429)"
                 _log.warning("%s 失败 masked=%s: %s", endpoint, masked, err[:300])
-                _record(masked, endpoint, t0, False, 0, err, usage_source="none",
-                        is_client_error=_is_client_error(e), source=source, project_id=project_id)
-                cat = _classify_error(err)
                 last_err = err
                 ra = _retry_after(e)
+                if cat == "rate":
+                    # 429：官方 Retry-After 优先；无头时按保守默认冷却处理（与
+                    # key_pool 冷却默认一致），不能因无头而直接失败——落入
+                    # quota/auth 分支会导致零冷却不换 key，反复撞墙。
+                    ra = ra if ra is not None else DEFAULT_RATE_COOLDOWN
                 if ra is not None:
                     last_retry_after = ra
-                if cat == "rate" and ra is not None:
+                _record(masked, endpoint, t0, False, 0, err, usage_source="none",
+                        is_client_error=_is_client_error(e), source=source, project_id=project_id,
+                        retry_after=ra)
+                if cat == "rate":
                     if ra < _RETRY_AFTER_SAME_KEY_MAX and same_key_waits < 2:
                         # 短等待：同 key 重试，不消耗别的 key 限流预算
                         time.sleep(ra)
                         same_key_waits += 1
                         continue
                     if attempt < 2:
-                        break  # 长等待：切换其他 key 重试
+                        break  # 长等待/默认冷却：切换其他 key 重试
                 if cat == "other" and _is_dns_error(e) and dns_retries < _DNS_RETRY_MAX:
                     # 瞬时 DNS 解析失败（getaddrinfo 等）：域名相同换 key 无意义，
                     # 短暂退避后同 key 重试（hosts/DNS 缓存秒级恢复后即可成功）
@@ -461,11 +476,64 @@ def _run_with_retry(endpoint: str, fn, on_success: Callable[[str, Any], None] | 
     return json.dumps(payload, ensure_ascii=False)
 
 
+# ── P1-1：search 响应缓存（命中不记账）────────────────────────
+# 命中语义：未调官方 API（不消耗官方配额）、不写 request_log（不记账）、
+# 不取 key（不消费本地令牌桶——命中消耗官方 0 资源，消费只会无谓地提前撞
+# 本地限流，故命中路径完全不经过 KeyPool）。
+# MCP 与 REST 代理（tavily_proxy）为独立进程，各自持有一份进程内缓存；
+# 跨进程失效信号文件非必需——TTL 自然过期即可（60s/10s 内新鲜度可控）。
+# 键 = 参数归一化后的最终透传参数（json.dumps 规范化）：mcp_default_parameters
+# 注入、类型归一化（include_answer="true"→True、chunks 钳制、country 小写）
+# 完成后的 kwargs 即实际生效参数，等价请求共享同一缓存条目，参数不同则
+# key 不同，不会串缓存。
+_SEARCH_CACHE_TTL = 60.0            # 常规 search（topic=general、无日期）缓存时长
+_SEARCH_CACHE_TTL_SENSITIVE = 10.0  # 时效敏感（news/finance/日期区间）短缓存
+_SEARCH_CACHE_MAXSIZE = 1024
+_search_cache = TTLCache(default_ttl=_SEARCH_CACHE_TTL, maxsize=_SEARCH_CACHE_MAXSIZE)
+
+
+def _search_cache_ttl(kwargs: dict) -> float:
+    """按参数选择缓存 TTL：news/finance 或带日期区间 → 短 TTL。
+
+    news/finance 结果时效性强，60s 陈旧缓存价值低；日期区间通常用于特定
+    窗口分析。短 TTL（10s）仍能吸收搜索代理场景的瞬时重复请求（客户端
+    重试/多轮工具调用反复同 query），同时把陈旧窗口压缩到 10s。
+    """
+    if str(kwargs.get("topic") or "").strip().lower() in ("news", "finance"):
+        return _SEARCH_CACHE_TTL_SENSITIVE
+    if kwargs.get("time_range") or kwargs.get("start_date") or kwargs.get("end_date"):
+        return _SEARCH_CACHE_TTL_SENSITIVE
+    return _SEARCH_CACHE_TTL
+
+
+def _search_cache_key(kwargs: dict) -> str:
+    """缓存键：最终生效参数 json 规范化序列化（排序保证键稳定）。"""
+    return json.dumps(kwargs, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _search_cache_store(key: str, ttl: float, out: str) -> None:
+    """search 成功响应写入缓存；错误响应不缓存。
+
+    错误不缓存：_run_with_retry 失败返回 {"error": ...}（代理侧为
+    {"detail": ...}），若缓存错误，客户端会在 TTL 内反复拿到过期错误，
+    且无法感知错误已恢复。
+    """
+    try:
+        data = json.loads(out)
+    except Exception:  # noqa: BLE001
+        return
+    if isinstance(data, dict) and not data.get("error") and "detail" not in data:
+        _search_cache.set(key, out, ttl)
+
+
 # ═══════════════════════════════════════════════════════════════
 # Tools
 # ═══════════════════════════════════════════════════════════════
 
-@mcp.tool()
+@mcp.tool(
+    title="Tavily 网页搜索",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
 async def tavily_search(
     query: str,
     search_depth: str = "basic",
@@ -557,15 +625,29 @@ async def tavily_search(
         except ValueError as e:
             return json.dumps({"error": str(e)}, ensure_ascii=False)
 
+    # P1-1：search 响应缓存——参数归一化完成后查缓存；命中直接返回
+    # （未调官方 API、不写 request_log、不取 key/不消费本地令牌桶）。
+    # 只缓存成功响应：_search_cache_store 会过滤错误 JSON。
+    cache_key = _search_cache_key(kwargs)
+    cache_ttl = _search_cache_ttl(kwargs)
+    cached = _search_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
     def _do(client: TavilyClient):
         return client.search(**kwargs)
 
     # 同步工具在 MCP 事件循环内执行会阻塞整个服务器：async 工具 + to_thread
     # 让耗时调用（Tavily API、重试）在线程池中运行，避免阻塞其他请求。
-    return await anyio.to_thread.run_sync(_run_with_retry, "search", _do)
+    out = await anyio.to_thread.run_sync(_run_with_retry, "search", _do)
+    _search_cache_store(cache_key, cache_ttl, out)
+    return out
 
 
-@mcp.tool()
+@mcp.tool(
+    title="Tavily 链接内容提取",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
 async def tavily_extract(
     urls: list[str],
     extract_depth: str = "basic",
@@ -620,7 +702,10 @@ async def tavily_extract(
     return await anyio.to_thread.run_sync(_run_with_retry, "extract", _do)
 
 
-@mcp.tool()
+@mcp.tool(
+    title="Tavily 网站爬取",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
 async def tavily_crawl(
     url: str,
     max_depth: int = 2,
@@ -701,7 +786,10 @@ async def tavily_crawl(
     return await anyio.to_thread.run_sync(_run_with_retry, "crawl", _do)
 
 
-@mcp.tool()
+@mcp.tool(
+    title="Tavily 网站地图",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
 async def tavily_map(
     url: str,
     max_depth: int = 2,
@@ -810,6 +898,16 @@ def _research_impl(input: str, model: str, citation_format: str,
     if max_subsources is not None:
         kwargs["max_subsources"] = max_subsources
 
+    # P1-3：research 同样受 per-project 本地预算约束（与 _run_with_retry 一致）。
+    # research 提交消耗大量积分，须受 daily_credits/rpm 预算拦截；拒绝时不提交、
+    # 不取 key、不记账（check 只读，被拒绝的请求无官方消耗，也不计入 rpm 窗口）。
+    _pid = (get_settings_fresh().get("mcp_project_id") or "")
+    if _pid:
+        _budget_reason = pool.check_project_budget(_pid)
+        if _budget_reason:
+            _log.warning("项目 %s 预算拒绝 research: %s", _pid, _budget_reason)
+            return json.dumps({"error": _budget_reason}, ensure_ascii=False)
+
     # 总时长默认按 model 对齐官方：mini/auto 300s、pro 900s。
     # 下限保护：research 官方生成报告通常需 1-5 分钟，客户端常显式传过小的
     # timeout（如 Cherry Studio 等默认 120s），会过早掐断流式/轮询导致频繁
@@ -842,6 +940,9 @@ def _research_impl(input: str, model: str, citation_format: str,
     # 都用同一桶；状态轮询/看板查询走默认桶（官方仅限创建任务）。
     try:
         client, masked = _get_client("research")
+    except RateLimitedError as e:
+        return json.dumps({"error": str(e), "retry_after": round(e.retry_after, 1)},
+                          ensure_ascii=False)
     except RuntimeError as e:
         return json.dumps({"error": str(e)}, ensure_ascii=False)
 
@@ -894,17 +995,48 @@ def _research_impl(input: str, model: str, citation_format: str,
             break
         except Exception as e:  # noqa: BLE001
             err = str(e)
-            cat = _classify_error(err)
+            cat = _classify_error(err, e)
+            if cat == "rate" and _classify_error(err) != "rate":
+                # 同 _run_with_retry：SDK 429（UsageLimitExceededError）detail 文案
+                # 兜底归一，保证 record_request/request_log 字符串分类一致
+                err = f"{err} (HTTP 429)"
             ra = _retry_after(e)
-            if cat == "rate" and ra is not None and ra < _RETRY_AFTER_SAME_KEY_MAX:
-                # 短限流等待：同 key 稍等后重试，避免白白消耗别的 key 限流预算
-                _log.info("research 提交限流(retry-after=%.0fs)，同 key 等待重试: %s", ra, err[:200])
-                time.sleep(ra)
-                continue
+            if cat == "rate":
+                # 429：官方 Retry-After 优先；无头时按保守默认冷却处理
+                # （与 _run_with_retry 一致），避免无头 429 直接失败不换 key
+                ra = ra if ra is not None else DEFAULT_RATE_COOLDOWN
+                # 每次 429 都记账（含冷却写入与 request_log）：短等待重试前
+                # 不记录会导致 rate_hit_count 不增、无冷却、无日志
+                _record(masked, "research", t0, False, 0, err, usage_source="none",
+                        is_client_error=_is_client_error(e), retry_after=ra)
+                if ra < _RETRY_AFTER_SAME_KEY_MAX:
+                    # 短限流等待：同 key 稍等后重试，避免白白消耗别的 key 限流预算
+                    _log.info("research 提交限流(retry-after=%.0fs)，同 key 等待重试: %s", ra, err[:200])
+                    time.sleep(ra)
+                    continue
+                if attempt < 2:
+                    # 长限流/默认冷却：切换其他 key 重试（与 _run_with_retry 一致），
+                    # 而非直接失败
+                    _log.info("research 提交限流(retry-after=%.0fs)，切换 key 重试: %s", ra, err[:200])
+                    try:
+                        client, masked = _get_client("research")
+                    except RateLimitedError as e2:
+                        return json.dumps({"error": str(e2), "retry_after": round(e2.retry_after, 1)},
+                                          ensure_ascii=False)
+                    except RuntimeError as e2:
+                        return json.dumps({"error": str(e2)}, ensure_ascii=False)
+                    continue
+                # 长 429 且尝试耗尽：返回限流错误（带 retry_after 供调用方退避）
+                _log.warning("research 提交失败 masked=%s: %s", masked, err[:300])
+                return json.dumps({"error": err, "key_used": masked,
+                                   "retry_after": round(ra, 1)}, ensure_ascii=False)
             if cat in ("quota", "auth") and attempt < 2:
                 _log.info("research 提交失败(%s)，切换 key 重试: %s", cat, err[:200])
                 try:
                     client, masked = _get_client("research")
+                except RateLimitedError as e2:
+                    return json.dumps({"error": str(e2), "retry_after": round(e2.retry_after, 1)},
+                                      ensure_ascii=False)
                 except RuntimeError as e2:
                     return json.dumps({"error": str(e2)}, ensure_ascii=False)
                 continue
@@ -917,7 +1049,7 @@ def _research_impl(input: str, model: str, citation_format: str,
                 except Exception as e2:  # noqa: BLE001
                     _log.warning("research 流式回退失败 masked=%s: %s", masked, str(e2)[:300])
                     _record(masked, "research", t0, False, 0, str(e2), usage_source="none",
-                            is_client_error=_is_client_error(e2))
+                            is_client_error=_is_client_error(e2), retry_after=_retry_after(e2))
                     return json.dumps({"error": str(e2), "key_used": masked}, ensure_ascii=False)
                 if last.get("status") in ("timeout", "error"):
                     _record(masked, "research", t0, False, 0,
@@ -927,7 +1059,7 @@ def _research_impl(input: str, model: str, citation_format: str,
                 return _dump(last)
             _log.warning("research 提交失败 masked=%s: %s", masked, err[:300])
             _record(masked, "research", t0, False, 0, err, usage_source="none",
-                    is_client_error=_is_client_error(e))
+                    is_client_error=_is_client_error(e), retry_after=ra)
             return json.dumps({"error": err, "key_used": masked}, ensure_ascii=False)
     if request_id is None:
         return json.dumps({"error": last_err, "key_used": masked}, ensure_ascii=False)
@@ -938,26 +1070,63 @@ def _research_impl(input: str, model: str, citation_format: str,
         return _dump({"request_id": request_id, "status": "submitted", "key_used": masked})
 
     # ── wait=True：轮询直到完成 ─────────────────────────────────
-    try:
-        deadline = time.time() + timeout
-        last = resp
-        while time.time() < deadline:
-            time.sleep(poll_interval)
+    # 轮询中断回收（P2-4.3）：get_research 异常（connection reset/超时等）时服务端
+    # 任务可能仍在运行——不重新提交（避免重复任务双倍消耗），按错误类别处理：
+    #   - auth/quota/bad_request 等确定性失败（key 失效/任务不可达）：立即停止轮询
+    #     返回明确错误（request_id→key 映射在提交时已落库，客户端可用
+    #     tavily_research_status 继续回收）；
+    #   - 429 限流 / 其他瞬时错误（连接中断等）：按退避时长等待后继续用同一 key
+    #     轮询回收（pinned key 冷却中由 _query_research_status 抛 RateLimitedError，
+    #     这里仅涉及本进程已取到的 client，按官方 Retry-After 退避）。
+    # 循环直到 deadline；若曾中断则返回时附注回收提示。
+    deadline = time.time() + timeout
+    last = resp
+    interrupted = False
+    while time.time() < deadline:
+        time.sleep(poll_interval)
+        try:
             last = client.get_research(request_id)
-            status = last.get("status", "") if isinstance(last, dict) else ""
-            if status in ("completed", "failed", "error", "cancelled"):
-                break
-        _record(masked, "research", t0, True, _usage_credits(last)[0], request_id=request_id, usage_source="unknown")
-        return _dump(last)
-    except Exception as e:  # noqa: BLE001
-        _log.warning("research 轮询失败 masked=%s: %s", masked, str(e)[:300])
-        _record(masked, "research", t0, False, 0, str(e), request_id=request_id, usage_source="none",
-                is_client_error=_is_client_error(e))
-        return json.dumps({"error": str(e), "request_id": request_id, "key_used": masked},
-                          ensure_ascii=False)
+        except Exception as e:  # noqa: BLE001
+            err = str(e)
+            cat = _classify_error(err, e)
+            if cat in ("auth", "quota", "bad_request"):
+                # 确定性失败：key 不可用/任务不存在，继续轮询无意义
+                _log.warning("research 轮询失败(确定性) masked=%s: %s", masked, err[:300])
+                _record(masked, "research", t0, False, 0, err, request_id=request_id,
+                        usage_source="none", is_client_error=_is_client_error(e),
+                        retry_after=_retry_after(e))
+                return json.dumps({"error": err, "request_id": request_id,
+                                   "key_used": masked}, ensure_ascii=False)
+            # 瞬时错误（连接中断/限流）：任务可能仍在运行，退避后继续轮询回收，
+            # 不重新提交
+            ra = _retry_after(e)
+            if cat == "rate":
+                ra = ra if ra is not None else DEFAULT_RATE_COOLDOWN
+            _log.warning("research 轮询中断，退避后继续回收 masked=%s: %s", masked, err[:200])
+            _record(masked, "research", t0, False, 0, err, request_id=request_id,
+                    usage_source="none", is_client_error=_is_client_error(e),
+                    retry_after=ra)
+            time.sleep(min(float(ra if ra is not None else poll_interval), 5.0))
+            interrupted = True
+            continue
+        status = last.get("status", "") if isinstance(last, dict) else ""
+        if status in ("completed", "failed", "error", "cancelled"):
+            break
+    _record(masked, "research", t0, True, _usage_credits(last)[0], request_id=request_id, usage_source="unknown")
+    if interrupted:
+        # 轮询曾中断：结果可能不完整（或未完成），附注回收信息
+        out = dict(last) if isinstance(last, dict) else {"status": str(last)}
+        out["poll_interrupted"] = True
+        out["note"] = ("轮询期间连接中断，任务可能仍在服务端运行；request_id 已记录，"
+                       f"可用 tavily_research_status('{request_id}') 继续查询回收结果。")
+        return _dump(out)
+    return _dump(last)
 
 
-@mcp.tool()
+@mcp.tool(
+    title="Tavily 深度研究",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
 async def tavily_research(
     input: str,
     model: str = "auto",
@@ -1004,7 +1173,10 @@ async def tavily_research(
     )
 
 
-@mcp.tool()
+@mcp.tool(
+    title="Tavily 深度研究状态查询",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
 async def tavily_research_status(request_id: str) -> str:
     """Check the status/result of a previously submitted research task.
 
@@ -1023,6 +1195,12 @@ async def tavily_research_status(request_id: str) -> str:
             _record(masked, "research-status", t0, True, _usage_credits(resp)[0],
                     request_id=request_id, usage_source="unknown")
             return json.dumps(resp, ensure_ascii=False, indent=2)
+        except RateLimitedError as e:
+            # 全池限流/冷却（含 pinned key 冷却中）：返回限流信号（含
+            # retry_after），供客户端正确退避，而非 500 语义错误
+            _log.warning("research-status 全池限流 masked=%s: %s", masked, str(e)[:200])
+            return json.dumps({"error": str(e), "request_id": request_id,
+                               "retry_after": round(e.retry_after, 1)}, ensure_ascii=False)
         except Exception as e:  # noqa: BLE001
             _log.warning("research-status 失败 masked=%s: %s", masked, str(e)[:300])
             _record(masked, "research-status", t0, False, 0, str(e), request_id=request_id, usage_source="none",
@@ -1041,9 +1219,11 @@ _RESEARCH_TASK_TTL = 30.0        # 非终态任务缓存（秒）
 _RESEARCH_TASK_DONE_TTL = 300.0  # 终态任务缓存（秒）
 _RESEARCH_TASK_QUERY_CAP = 15   # 单次刷新最多实际查询多少个任务
 _RESEARCH_TASK_QUERY_TIMEOUT = 10.0  # 单次看板状态查询超时（秒）：看板只需状态，避免慢请求拖到全局 60s
-# 终态任务摘要落盘（data/research_tasks_cache.json）：跨重启恢复，避免重启后
-# 重新调官方 API 拉取已完成任务状态。仅终态任务落盘（进行中任务会过期，不固化）；
-# 7 天有效期（月度重置前任务状态基本可信，超过则重新查询确认）。
+# 终态任务摘要落库（research_store 的 research_tasks_cache 表，与 key_pool 同一
+# tavily_keys.db）：跨重启恢复，避免重启后重新调官方 API 拉取已完成任务状态。
+# 仅终态任务落库（进行中任务会过期，不固化）；7 天有效期（月度重置前任务状态
+# 基本可信，超过则重新查询确认）。旧 research_tasks_cache.json 在 research_store
+# 初始化时自动导入并改名备份。
 _RESEARCH_TASK_PERSIST_TTL = 7 * 86400.0
 _RESEARCH_TASKS_CACHE_PATH = runtime_dir() / "research_tasks_cache.json"
 _TASKS_CACHE_SAVE_INTERVAL = 5.0   # 落盘节流（秒）：避免每次刷新都写盘
@@ -1066,23 +1246,17 @@ def _research_content_preview(resp: dict, n: int = _RESEARCH_TASK_CONTENT_PREVIE
 
 
 def _load_research_tasks_cache() -> None:
-    """加载落盘的终态任务摘要到内存缓存（跨重启，避免重新调官方 API）。
+    """从 SQLite 加载落库的终态任务摘要到内存缓存（跨重启，避免重新调官方 API）。
 
-    只加载终态且未超过 _RESEARCH_TASK_PERSIST_TTL 的任务；进行中任务不落盘、
-    不加载（其状态会过期）。文件损坏/格式异常时安全回退为空缓存。
+    只加载终态且未超过 _RESEARCH_TASK_PERSIST_TTL 的任务；进行中任务不落库、
+    不加载（其状态会过期）。读库异常时安全回退为空缓存。
     """
     global _research_task_cache
     try:
-        if not _RESEARCH_TASKS_CACHE_PATH.exists():
-            return
-        data = json.loads(_RESEARCH_TASKS_CACHE_PATH.read_text(encoding="utf-8-sig"))
-        if not isinstance(data, dict):
-            return
+        data = research_store.load_tasks_cache()
         now = time.time()
         loaded = 0
         for rid, item in data.items():
-            if not isinstance(item, dict):
-                continue
             status = str(item.get("status") or "")
             if status not in _TERMINAL_STATUSES:
                 continue
@@ -1095,14 +1269,14 @@ def _load_research_tasks_cache() -> None:
             _research_task_cache[str(rid)] = (ts, preview, _RESEARCH_TASK_PERSIST_TTL)
             loaded += 1
         if loaded:
-            _log.info("research 看板缓存落盘加载 %d 个终态任务", loaded)
+            _log.info("research 看板缓存落库加载 %d 个终态任务", loaded)
     except Exception:  # noqa: BLE001
-        _log.warning("research 看板缓存落盘加载失败，回退空缓存")
+        _log.warning("research 看板缓存落库加载失败，回退空缓存")
         _research_task_cache = {}
 
 
 def _save_research_tasks_cache() -> None:
-    """把内存中的终态任务摘要原子落盘（先写临时文件再 rename）。
+    """把内存中的终态任务摘要写入 SQLite（research_tasks_cache 表，upsert）。
 
     仅持久化终态且未过期任务（进行中任务状态会变化，不固化）。
     """
@@ -1119,15 +1293,10 @@ def _save_research_tasks_cache() -> None:
             if preview.get("error"):
                 item["error"] = preview["error"]
             persist[str(rid)] = item
-    if not persist:
-        return
     try:
-        _RESEARCH_TASKS_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _RESEARCH_TASKS_CACHE_PATH.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(persist, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(_RESEARCH_TASKS_CACHE_PATH)
+        research_store.save_tasks_cache(persist)
     except Exception as e:  # noqa: BLE001
-        _log.warning("research 看板缓存落盘失败: %s", str(e)[:200])
+        _log.warning("research 看板缓存落库失败: %s", str(e)[:200])
 
 
 def _maybe_save_research_tasks_cache() -> None:
@@ -1146,24 +1315,38 @@ _load_research_tasks_cache()
 
 def _query_research_status(request_id: str, pinned_masked: str = "",
                            timeout: float | None = None) -> tuple[dict, str]:
-    """查询 research 任务状态。任务按 key 隔离：优先用提交时的 key，避免 404。
+    """查询 research 任务状态。任务按 key 隔离：必须用提交时的同一 key。
 
-    返回 (响应 dict, 实际使用的 masked key)。池空等场景抛异常由调用方处理。
+    返回 (响应 dict, 实际使用的 masked key)。
+    - pinned key 有效：先做 429 冷却检查（冷却期抛 RateLimitedError，P0 行为），
+      再直接用原 key 查询；
+    - pinned key 不可用（删除/停用/耗尽）：抛 ResearchKeyUnavailableError 明确
+      报错，不回退池轮询（用其他 key 查询必 404，纯死路）；
+    - 无映射：抛 ResearchTaskNotFoundError（无法确定查询用 key）。
     timeout：单次查询超时（秒）。SDK 的 get_research 不支持 timeout 参数，这里
     通过临时覆盖 session 默认超时实现；为 None 时沿用 _REQUEST_TIMEOUT。
     """
-    client = None
-    masked = ""
-    if pinned_masked:
-        k = pool.get_key(pinned_masked)
-        if k is not None and k.is_active and not k.is_exhausted:
-            client = _client_for(k.key)
-            masked = pinned_masked
-    if client is None:
-        client, masked = _get_client()
+    if not pinned_masked:
+        raise ResearchTaskNotFoundError(
+            f"未找到 research 任务 {request_id} 的提交记录，无法确定查询用 key。"
+            "如确认任务存在，请用提交时的 API key 直接查询官方 Tavily。"
+        )
+    k = pool.get_key(pinned_masked)
+    if k is None or not k.is_active or k.is_exhausted:
+        raise ResearchKeyUnavailableError(
+            f"research 任务 {request_id} 提交时使用的 API key（{pinned_masked}）"
+            "已不可用（停用/耗尽/删除），无法用原 key 查询；request_id 仍可通过"
+            "官方 Tavily 控制台用原 key 查询。"
+        )
+    # pinned key 在 429 冷却期内：返回限流信号（携带剩余冷却），不直接发请求
+    # （冷却列跨进程共享，其他进程写入的 429 同样生效）
+    remaining = pool.rate_limit_remaining(pinned_masked)
+    if remaining > 0:
+        raise RateLimitedError(remaining)
+    client = _client_for(k.key)
     if timeout is None:
-        return client.get_research(request_id), masked
-    return _get_research_with_timeout(client, request_id, timeout), masked
+        return client.get_research(request_id), pinned_masked
+    return _get_research_with_timeout(client, request_id, timeout), pinned_masked
 
 
 def _get_research_with_timeout(client: TavilyClient, request_id: str, timeout: float) -> dict:
@@ -1299,7 +1482,10 @@ def retry_research_task(request_id: str) -> dict:
         return {"ok": False, "error": str(e)[:300]}
 
 
-@mcp.tool()
+@mcp.tool(
+    title="Tavily Key 池状态",
+    annotations=ToolAnnotations(readOnlyHint=True),
+)
 async def tavily_pool_status() -> str:
     """Get API key pool status — active keys, usage stats, anomalies, aggregate capacity."""
 
@@ -1498,15 +1684,15 @@ def main():
     """按 config.json 启动 MCP 服务。
 
     - mcp_transport=stdio           : 标准输入输出模式，供 AI 客户端直接拉起本进程
-    - mcp_transport=sse             : SSE 网络服务（默认），局域网内可通过 URL 访问
-    - mcp_transport=streamable-http : Streamable HTTP 网络服务
+    - mcp_transport=sse             : SSE 网络服务（官方已 Deprecated，仍可用），局域网内可通过 URL 访问
+    - mcp_transport=streamable-http : Streamable HTTP 网络服务（默认）
     - mcp_token 非空时，网络模式要求请求携带 `Authorization: Bearer <token>`
     """
     from mcp.server.transport_security import TransportSecuritySettings
     from settings import get_settings
 
     cfg = get_settings()
-    transport = (cfg.get("mcp_transport") or "sse").strip().lower()
+    transport = (cfg.get("mcp_transport") or "streamable-http").strip().lower()
     if transport == "stdio":
         # stdio 模式由 AI 客户端直接拉起本地进程，不参与网络鉴权
         mcp.run(transport="stdio")

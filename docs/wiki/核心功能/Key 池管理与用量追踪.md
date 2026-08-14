@@ -54,6 +54,16 @@ graph TD
 - `activate_key(masked)`：重新启用，同时清零错误计数和 exhausted 标记。
 - `mark_exhausted(masked, reason)`：标记额度耗尽，移出轮询，保留可恢复状态。
 - `mark_recovered(masked)`：清除额度耗尽标记，通常在月度重置后调用。
+- `update_key(masked, alias=None, group_name=None)`：更新 Key 的别名 / 分组（`None` 表示不修改，空字符串表示清空）。
+
+### 别名与分组（P1-4）
+
+每个 Key 可设置两个自定义展示标签（仅用于面板识别，不参与选 Key / 限流逻辑）：
+
+- **别名（alias）**：如「生产主账号」「测试账号」。
+- **分组（group_name）**：如 `prod` / `dev` / 团队名。
+
+两者均可在 Key 列表的行内编辑按钮（铅笔图标）中修改，最长 100 字符，留空即未设置。适合多账号池中按用途区分不同 Tavily 账号对应的 Key。
 
 ### 密钥安全存储
 
@@ -214,7 +224,7 @@ flowchart TD
 
 聚合统计：
 
-- `get_aggregate()` 返回全池总积分、已用积分、剩余积分、可用 Key 数量和使用百分比。
+- `get_aggregate()` 返回全池总积分、已用积分、剩余积分（均为各账号之和）、可用 Key 数量和使用百分比。
 - 日志 API 可基于 `request_log` 统计总请求数、成功/失败数、积分消耗。
 - 趋势图数据按天聚合，带 30 秒 TTL 缓存。
 

@@ -3,13 +3,14 @@
 运行时数据统一集中到 runtime_dir()/data（v0.3.0 起，见 app/paths.py），
 备份 = 把关键文件打包为 zip。备份集：
   - config.json                  （配置）
-  - tavily_keys.db / -wal        （Key 池与请求日志；WAL 模式下需连 wal 一起）
-  - research_keys.json           （research 任务 → key 映射，任务按 key 隔离）
-  - research_tasks_cache.json    （research 任务看板终态缓存）
-  - .tavily-secret.key           （Fernet 加密密钥；条件性：存在才打包。Windows DPAPI /
-                                   无加密后端下不存在，属于正常情况）
+  - tavily_keys.db / -wal        （Key 池与请求日志；WAL 模式下需连 wal 一起；
+                                   research 任务映射与看板缓存已并入此库，见 research_store.py）
+  - research_keys.json           （旧版 research 任务 → key 映射；0.15 起已迁 SQLite，条目仅兼容旧数据/旧备份）
+  - research_tasks_cache.json    （旧版 research 任务看板终态缓存；同上已迁 SQLite）
 
 注意：
+  - .tavily-secret.key（Fernet 加密密钥）默认不打包：拿到备份即拿到全部明文 API Key，
+    故从备份白名单排除；用户如需迁移密钥，请自行导出该文件。
   - 不备份 *-shm（sqlite WAL 的共享内存索引，可由 db+wal 重建，恢复时删除旧的）。
   - 不备份 *.log（可再生）。
   - 恢复前把现有同名文件改名为 <name>.pre-restore-<ts>，绝不静默覆盖丢数据。
@@ -26,17 +27,19 @@ from paths import runtime_dir
 
 _log = get_logger("backup")
 
-# 备份集（zip 内条目名 = data/ 下文件名）
+# 备份集（zip 内条目名 = data/ 下文件名）。
+# 注意：.tavily-secret.key（Fernet 加密密钥）刻意不在白名单内——备份含密钥即等于
+# 泄露全部明文 API Key，故默认排除；用户如需迁移密钥请自行导出该文件。
 _BACKUP_FILES = (
     "config.json",
     "tavily_keys.db",
     "tavily_keys.db-wal",
+    # 0.15 起 research 任务映射/看板缓存已并入 tavily_keys.db（research_store.py），
+    # 以下两条仅兼容旧数据/旧备份，文件不存在时自动跳过。
     "research_keys.json",
     "research_tasks_cache.json",
-    ".tavily-secret.key",
 )
 # 恢复时必需的文件（缺任一视为备份不完整，直接拒绝）。
-# .tavily-secret.key 是条件性条目：Windows DPAPI / 无加密后端下不存在，不能作为必需项。
 _REQUIRED = {"config.json", "tavily_keys.db"}
 
 
@@ -177,9 +180,9 @@ def restore_from(zip_path: str | Path) -> int:
 
     安全策略：
     - 校验 zip 含必需文件（config.json / tavily_keys.db），缺任一直接拒绝
-      （避免半成品备份破坏现有数据）；.tavily-secret.key 为条件性条目，
-      备份中没有（DPAPI / 无加密后端）时不影响恢复。
-    - 只解压白名单条目，防路径穿越 / 恶意条目。
+      （避免半成品备份破坏现有数据）。
+    - 只解压白名单条目，防路径穿越 / 恶意条目；.tavily-secret.key 不在白名单内，
+      旧备份中的该条目也不会被解压写回（防密钥经恢复流程被覆写）。
     - 恢复前把现有同名文件改名为 <name>.pre-restore-<ts>，避免覆盖丢数据。
     - 删除旧的 -shm（WAL 共享索引可重建），避免与恢复的 db/wal 不一致。
     """

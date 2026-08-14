@@ -1,0 +1,58 @@
+# Tavily Key Pool — Docker Compose（Linux Server 版容器化）
+#
+# 用法（在 deploy/ 目录下执行）：
+#   docker compose build          # 构建镜像（依赖根目录 .dockerignore）
+#   docker compose up -d          # 启动面板服务
+#   docker compose logs -f        # 查看日志
+#   docker compose down           # 停止并移除容器（数据保留在卷/目录中）
+#
+# 端口（settings 默认值）：
+#   8000  面板 / API（映射到宿主机 8000）
+#   8001  MCP 服务（默认不映射：由面板按 mcp_auto_start 随动子进程；
+#         需对外暴露时用 mcp profile 启动独立 MCP 容器）
+#   8002  搜索代理（默认不映射；需对外暴露时自行添加 "8002:8002"）
+#
+# 数据持久化：./data（deploy 的上级目录，即项目根 data/）挂载到容器 /app/data，
+#   config.json、.tavily-secret.key、tavily_keys.db、日志、backups/ 全部在其中。
+#   bind mount 首次使用时请确保目录属主为 10001（tavily 用户）：
+#     sudo chown -R 10001:10001 data
+#   或改用命名卷（见下方注释备选）。
+#
+# 本配置未经实测（Windows 无 Docker 环境，仅产出文件）。
+
+services:
+  dashboard:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: tavily-key:latest
+    container_name: tavily-dashboard
+    restart: unless-stopped
+    ports:
+      - "8000:8000"          # 面板 / API
+      # - "8001:8001"        # 如面板内随动的 MCP 子进程需对外暴露，取消注释
+      # - "8002:8002"        # 如搜索代理需对外暴露，取消注释（务必设置 proxy_token）
+    volumes:
+      - ../data:/app/data    # 数据持久化（config.json / .tavily-secret.key / db / 日志）
+      # 备选：命名卷（免 chown，但 config.json 不易直接编辑）
+      # - tavily-data:/app/data
+    environment:
+      - PYTHONUNBUFFERED=1
+    # 健康检查需镜像内置 curl/wget，slim 未带，此处不做；用 docker logs / curl 宿主机端口验证
+
+  # 独立 MCP 容器（可选）：与 systemd 的 tavily-mcp.service 等价
+  # （python app/mcp_server.py，按 config.json 的 mcp_transport 监听 mcp_port）。
+  # 注意：与 dashboard 内 mcp_auto_start 随动子进程二选一，勿同时开启
+  # （两者会竞争同一 mcp_port）。
+  mcp:
+    profiles: ["mcp"]        # 启动: docker compose --profile mcp up -d mcp
+    image: tavily-key:latest # 复用 dashboard 构建的镜像
+    container_name: tavily-mcp
+    restart: unless-stopped
+    command: ["python", "app/mcp_server.py"]
+    ports:
+      - "8001:8001"          # MCP（sse / streamable-http）
+    volumes:
+      - ../data:/app/data
+    environment:
+      - PYTHONUNBUFFERED=1

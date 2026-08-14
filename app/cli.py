@@ -169,7 +169,11 @@ def cmd_audit(args):
         # 用 SQL 聚合（近 24h），避免拉全量日志逐行统计。
         proj = pool.project_stats(1)
         if proj:
-            print("  按项目: " + ", ".join(f"{k}={v}" for k, v in sorted(proj.items())))
+            print("  按项目: " + ", ".join(
+                f"{k}={v.get('requests', 0)}次/{v.get('credits', 0)}积分"
+                if isinstance(v, dict) else f"{k}={v}"
+                for k, v in sorted(proj.items())
+            ))
     except Exception:  # noqa: BLE001
         pass
     # Research 任务看板概览（仅统计，不逐个调官方接口）
@@ -211,8 +215,9 @@ def cmd_backup(args):
 
     dest = backup_to(args.path)
     print(f"备份完成: {dest}")
-    print("备份内容：config.json、tavily_keys.db(+wal)、research_keys.json、")
-    print("research_tasks_cache.json，及存在时的 .tavily-secret.key（Fernet 加密密钥）。")
+    print("备份内容：config.json、tavily_keys.db(+wal，research 任务映射与看板缓存")
+    print("已并入其中)、旧版 research_keys.json / research_tasks_cache.json（存在时）、")
+    print("及存在时的 .tavily-secret.key（Fernet 加密密钥）。")
 
 
 def cmd_restore(args):

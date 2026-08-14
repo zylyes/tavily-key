@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Body
+from fastapi.responses import JSONResponse
 
 router = APIRouter()
 
@@ -55,6 +56,33 @@ def api_keys_activate(payload: dict = Body(...)):
     pool.activate_key(payload["masked"])
     _api_cache.invalidate("logs:")
     return {"ok": True}
+
+
+@router.post("/api/keys/update")
+def api_keys_update(payload: dict = Body(...)):
+    """更新 Key 的别名 / 分组（P1-4）。
+
+    body：{masked, alias?, group_name?}；alias / group_name 缺省或 None 表示
+    不修改，空字符串表示清空。鉴权与其余 /api/* 一致（auth_middleware）。
+    """
+    from dashboard import _api_cache, pool
+
+    masked = (payload.get("masked") or "").strip()
+    if not masked:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "masked is required"})
+    updated = pool.update_key(
+        masked,
+        payload.get("alias"),
+        payload.get("group_name"),
+    )
+    if updated is None:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "key not found"})
+    _api_cache.invalidate("logs:")
+    return {"ok": True, "key": {
+        "masked": updated.masked,
+        "alias": updated.alias,
+        "group_name": updated.group_name,
+    }}
 
 
 @router.post("/api/health")

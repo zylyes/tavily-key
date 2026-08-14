@@ -21,6 +21,11 @@ _log = get_logger("key_pool")
 # 官方开发环境限流 100 RPM，默认按 90% 留余量
 DEFAULT_RPM = 90
 
+# 收到 429 但无 Retry-After 头时的保守冷却时长（秒）：官方 429 通常带
+# retry-after 头（见 Tavily 官方文档），无头时用此默认避免零冷却反复撞墙。
+# 与 mcp_server 侧「无头 429 也换 key」的默认退避值保持一致。
+DEFAULT_RATE_COOLDOWN = 10.0
+
 # request_log 保留策略：默认保留 90 天，每插入 _LOG_PRUNE_EVERY 条触发一次清理，
 # 避免长期运行 request_log 无界增长（可由配置 log_retention_days 覆盖，0=不清理）。
 LOG_RETENTION_DAYS = 90
@@ -64,6 +69,32 @@ class _TokenBucket:
                 return 0.0
             return (cost - self._tokens) / self._rate
 
+    def tokens_remaining(self) -> float:
+        """当前可用令牌数（不消耗令牌，按经过时间补偿后返回）。"""
+        with self._lock:
+            now = time.time()
+            self._tokens = min(self._capacity, self._tokens + (now - self._updated) * self._rate)
+            self._updated = now
+            return self._tokens
+
+    def carry_tokens(self, tokens: float) -> None:
+        """以给定令牌数灌入（上限为新桶容量），用于 rpm 变化重建桶时迁移剩余令牌。"""
+        with self._lock:
+            self._tokens = max(0.0, min(float(self._capacity), tokens))
+            self._updated = time.time()
+
+
+class RateLimitedError(RuntimeError):
+    """全池限流/冷却：等待超过 rate_limit_max_wait 仍无可用 key。
+
+    携带 retry_after（最早可用的预计等待秒数）：调用方应返回
+    429 + Retry-After 头让客户端退避，而非继续消耗令牌强发。
+    """
+
+    def __init__(self, retry_after: float):
+        super().__init__("All keys are rate limited")
+        self.retry_after = retry_after
+
 
 def _ensure_columns(conn, table: str, cols: dict[str, str]):
     """旧库迁移：为表补充缺失的列（ALTER TABLE ADD COLUMN，容忍失败）。"""
@@ -97,6 +128,8 @@ class ApiKey:
     plan_limit: int = 0
     research_usage: int = 0
     usage_synced_at: float = 0.0
+    alias: str = ""
+    group_name: str = ""
 
     @property
     def effective_limit(self) -> int:
@@ -226,7 +259,11 @@ class KeyPool:
                 plan_usage INTEGER DEFAULT 0,
                 plan_limit INTEGER DEFAULT 0,
                 research_usage INTEGER DEFAULT 0,
-                usage_synced_at REAL DEFAULT 0
+                usage_synced_at REAL DEFAULT 0,
+                rate_limited_until REAL DEFAULT 0,
+                rate_hit_count INTEGER DEFAULT 0,
+                alias TEXT DEFAULT '',
+                group_name TEXT DEFAULT ''
             )
             """
         )
@@ -255,6 +292,14 @@ class KeyPool:
             "plan_limit": "INTEGER DEFAULT 0",
             "research_usage": "INTEGER DEFAULT 0",
             "usage_synced_at": "REAL DEFAULT 0",
+            # 429 冷却列：收到 rate 错误后冷却至 rate_limited_until（unix 秒），
+            # 期间该 key 被选 key 路径跳过，到期自动恢复（时间戳比较，无后台任务）。
+            # rate_hit_count 累计 429 次数，供面板排查限流热点。
+            "rate_limited_until": "REAL DEFAULT 0",
+            "rate_hit_count": "INTEGER DEFAULT 0",
+            # 别名 / 分组（P1-4）：用户自定义展示标签，便于区分多账号 key 的用途
+            "alias": "TEXT DEFAULT ''",
+            "group_name": "TEXT DEFAULT ''",
         })
         _ensure_columns(conn, "request_log", {
             "request_id": "TEXT DEFAULT ''",
@@ -399,6 +444,33 @@ class KeyPool:
         conn.commit()
         self._invalidate_caches()
 
+    def update_key(self, masked: str, alias: str | None = None, group_name: str | None = None) -> ApiKey | None:
+        """更新 Key 的别名 / 分组（P1-4），返回更新后的 ApiKey（key 不存在返回 None）。
+
+        alias / group_name 传 None（或省略）表示不修改该字段；传空字符串表示
+        清空。别名与分组仅作展示/筛选标签，不参与选 key 逻辑。
+        """
+        sets: list[str] = []
+        params: list = []
+        if alias is not None:
+            sets.append("alias=?")
+            params.append((alias or "").strip()[:100])
+        if group_name is not None:
+            sets.append("group_name=?")
+            params.append((group_name or "").strip()[:100])
+        if not sets:
+            return self.get_key(masked)
+        params.append(masked)
+        conn = self._get_conn()
+        cur = conn.execute(
+            f"UPDATE api_keys SET {', '.join(sets)} WHERE masked=?", params
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            return None
+        self._invalidate_caches()
+        return self.get_key(masked)
+
     def mark_exhausted(self, masked: str, reason: str = ""):
         """标记 key 额度耗尽（432/433）：移出轮询，但保留可恢复（月度重置后自动恢复）。"""
         conn = self._get_conn()
@@ -455,6 +527,8 @@ class KeyPool:
             plan_limit=row["plan_limit"] or 0,
             research_usage=row["research_usage"] or 0,
             usage_synced_at=row["usage_synced_at"] or 0.0,
+            alias=row["alias"] or "",
+            group_name=row["group_name"] or "",
         )
 
     def list_keys(self) -> list[ApiKey]:
@@ -477,10 +551,32 @@ class KeyPool:
         return row["cnt"]
 
     # ── Load balancing ─────────────────────────────────────────
+    @staticmethod
+    def _cooling(row: sqlite3.Row, now: float | None = None) -> bool:
+        """该 key 是否处于 429 冷却期（rate_limited_until > now）。"""
+        until = row["rate_limited_until"]
+        if not until or until <= 0:
+            return False
+        return until > (now if now is not None else time.time())
+
+    def rate_limit_remaining(self, masked: str) -> float:
+        """该 key 剩余 429 冷却秒数（0 = 未在冷却或 key 不存在）。
+
+        供状态查询等 pinned key 路径在发请求前检查冷却：冷却期内应返回
+        限流信号（携带剩余时间）而非直接发请求。
+        """
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT rate_limited_until FROM api_keys WHERE masked=?", (masked,)
+        ).fetchone()
+        if row is None:
+            return 0.0
+        return max(0.0, (row["rate_limited_until"] or 0) - time.time())
+
     def _active_rows(self) -> list[sqlite3.Row]:
         conn = self._get_conn()
         return conn.execute(
-            "SELECT key, masked FROM api_keys WHERE is_active=1 AND is_exhausted=0 "
+            "SELECT key, masked, rate_limited_until FROM api_keys WHERE is_active=1 AND is_exhausted=0 "
             "ORDER BY last_used_at ASC"
         ).fetchall()
 
@@ -508,9 +604,17 @@ class KeyPool:
                 by_endpoint = {}
                 self._buckets[masked] = by_endpoint
             b = by_endpoint.get(endpoint)
-            # 配置改动了该 endpoint 的限流 → 重建桶让新速率生效（热刷新）
-            if b is None or b.rate_per_min != rpm:
+            if b is None:
                 b = _TokenBucket(rpm)
+                by_endpoint[endpoint] = b
+            elif b.rate_per_min != rpm:
+                # 配置改动了该 endpoint 的限流 → 按新旧 rpm 比例迁移剩余令牌后重建
+                # （new = old_remaining × new_rpm / old_rpm）：防止调低 rpm 热刷新
+                # 瞬间放行一整桶（旧桶满容量直接换成小桶 = 免费送一桶令牌）。
+                old_rpm = b.rate_per_min
+                old_remaining = b.tokens_remaining()
+                b = _TokenBucket(rpm)
+                b.carry_tokens(old_remaining * rpm / old_rpm)
                 by_endpoint[endpoint] = b
             return b
 
@@ -521,7 +625,8 @@ class KeyPool:
         """Round-robin 取下一个 active 且未耗尽的 key（按 endpoint 独立限流桶）。
 
         endpoint：'search'/'extract'/'crawl'/'map'/'research' 等，对应 endpoint_rpm
-        配置；skip_limited=True 时跳过该 endpoint 令牌不足的 key。
+        配置；skip_limited=True 时跳过该 endpoint 令牌不足的 key。429 冷却中的
+        key 一律跳过（冷却与令牌桶无关，见 record_request rate 分支）。
         """
         rows = self._active_rows()
         if not rows:
@@ -532,6 +637,8 @@ class KeyPool:
         for off in range(len(rows)):
             row = rows[(idx + off) % len(rows)]
             masked = row["masked"]
+            if self._cooling(row):
+                continue
             if not skip_limited or self._bucket(masked, endpoint).wait_time() <= 0:
                 self._consume_bucket(masked, endpoint)
                 return (self._decrypt_or_migrate(row["key"], masked), masked)
@@ -549,12 +656,13 @@ class KeyPool:
         432（官方额度耗尽）；剩余额度相同的 key 组内随机打散，防止固定顺序
         导致请求集中命中同一批 key（对标 TavilyProxyManager）。
 
-        skip_limited=True 时跳过该 endpoint 令牌不足的 key。
+        skip_limited=True 时跳过该 endpoint 令牌不足的 key；429 冷却中的 key
+        一律跳过（冷却与令牌桶无关，见 record_request rate 分支）。
         """
         conn = self._get_conn()
         rows = conn.execute(
             """
-            SELECT k.key, k.masked, k.credits_used, k.credits_limit, k.plan_limit
+            SELECT k.key, k.masked, k.credits_used, k.credits_limit, k.plan_limit, k.rate_limited_until
             FROM api_keys k
             WHERE k.is_active = 1 AND k.is_exhausted = 0
             ORDER BY
@@ -573,46 +681,91 @@ class KeyPool:
         for off in range(len(rows)):
             row = rows[(start + off) % len(rows)]
             masked = row["masked"]
+            if self._cooling(row):
+                continue
             if not skip_limited or self._bucket(masked, endpoint).wait_time() <= 0:
                 self._consume_bucket(masked, endpoint)
                 return (self._decrypt_or_migrate(row["key"], masked), masked)
         return None
 
-    def next_available_key(self, endpoint: str = "search") -> tuple[str, str] | None:
-        """按配置策略取一个当前可用（未超限流）的 key；全部受限时短暂等待最早的可用时机。
+    def _scan_available(self, endpoint: str) -> tuple[tuple[str, str] | None, float, float | None]:
+        """全池扫描（不含 429 冷却中的 key）：返回 (最短等待 key, 等待秒数, 冷却 key 最早到期)。
 
-        endpoint 指定限流桶：search/extract/crawl/map/research 各自独立，互不影响。
+        best 为 None 且 earliest_until 非 None 表示全部 key 处于 429 冷却；
+        best 为 None 且 earliest_until 为 None 表示池空（无 active key）。
         """
-        strategy = (get_settings().get("key_strategy") or "round-robin").strip().lower()
-        pick = self.next_key_least_used if strategy == "least-used" else self.next_key
-        r = pick(endpoint, skip_limited=True)
-        if r is not None:
-            return r
-        # 全部受限：等待最短等待时间的 key（上限 rate_limit_max_wait 秒）
-        max_wait = float(get_settings().get("rate_limit_max_wait") or 1.0)
-        deadline = time.time() + max_wait
         best: tuple[str, str] | None = None
         best_wait = float("inf")
+        # 冷却中 key 的最早到期时间：全部 key 冷却时作为 retry-after（冷却期可能
+        # 长达数十秒，不应误报「池空」，而应带 Retry-After 让客户端退避）。
+        earliest_until: float | None = None
         for row in self._active_rows():
             masked = row["masked"]
+            if self._cooling(row):
+                until = row["rate_limited_until"]
+                if earliest_until is None or until < earliest_until:
+                    earliest_until = until
+                continue
             w = self._bucket(masked, endpoint).wait_time()
             if w < best_wait:
                 best_wait = w
                 best = (self._decrypt_or_migrate(row["key"], masked), masked)
-        if best is None:
-            return None
-        if best_wait > 0:
-            wait = min(best_wait, max(0.0, deadline - time.time()))
-            if wait > 0:
-                time.sleep(wait)
-        self._consume_bucket(best[1], endpoint)
-        return best
+        return best, best_wait, earliest_until
+
+    def next_available_key(self, endpoint: str = "search") -> tuple[str, str] | None:
+        """按配置策略取一个当前可用（未超限流、未在 429 冷却）的 key。
+
+        endpoint 指定限流桶：search/extract/crawl/map/research 各自独立，互不影响。
+
+        全部受限时短暂等待最早的可用时机（上限 rate_limit_max_wait 秒，热刷新
+        读配置）；等待被截断仍无可用 key、或全部 key 处于 429 冷却时抛
+        RateLimitedError（不消费令牌强发，否则实际 RPM 超限），调用方应返回
+        429 + Retry-After 让客户端退避。池空（无 active key）返回 None。
+
+        等待期间其他进程可能给选中的 key 写入冷却（SQLite 冷却列跨进程共享）：
+        醒来后复查该 key 的冷却状态，已冷却则重新选 key，不放行（边界：选 key
+        与消费令牌非跨进程原子，冷却列保证 429 后的避让而非严格全局 RPM）。
+        """
+        strategy = (get_settings().get("key_strategy") or "round-robin").strip().lower()
+        pick = self.next_key_least_used if strategy == "least-used" else self.next_key
+        while True:
+            r = pick(endpoint, skip_limited=True)
+            if r is not None:
+                return r
+            # 全部受限：等待最短等待时间的 key（上限 rate_limit_max_wait 秒，热刷新读配置）
+            max_wait = float(get_settings_fresh().get("rate_limit_max_wait") or 1.0)
+            deadline = time.time() + max_wait
+            best, best_wait, earliest_until = self._scan_available(endpoint)
+            if best is None:
+                if earliest_until is not None:
+                    raise RateLimitedError(max(0.0, earliest_until - time.time()))
+                return None
+            if best_wait > 0:
+                remaining = max(0.0, deadline - time.time())
+                wait = min(best_wait, remaining)
+                if wait > 0:
+                    time.sleep(wait)
+                if best_wait > remaining:
+                    # 预计等待超过可等上限：不消费令牌强发（否则实际 RPM 超官方
+                    # per-key 限额），向上传递限流信号（调用方返回 429 + Retry-After）
+                    raise RateLimitedError(best_wait - remaining)
+                # 等待期间其他进程可能已给 best key 写入冷却（SQLite 冷却列跨
+                # 进程共享）：醒来后复查，已冷却则重新选 key（不消费令牌放行）。
+                conn = self._get_conn()
+                row = conn.execute(
+                    "SELECT rate_limited_until FROM api_keys WHERE masked=?", (best[1],)
+                ).fetchone()
+                if row is not None and self._cooling(row):
+                    continue
+            self._consume_bucket(best[1], endpoint)
+            return best
 
     # ── Usage recording ────────────────────────────────────────
     def record_request(self, masked: str, endpoint: str, latency_ms: float, success: bool,
                        credits: int = 0, error_msg: str = "", request_id: str = "",
                        usage_source: str = "", is_client_error: int = 0,
-                       source: str = "", project_id: str = ""):
+                       source: str = "", project_id: str = "",
+                       retry_after: float | None = None):
         """记录一次请求。usage_source：response/unknown/none（见 request_log 表注释）。
 
         is_client_error：1 表示该失败由客户端请求错误（HTTP 400/参数校验）导致，
@@ -620,6 +773,8 @@ class KeyPool:
         source：请求来源标记（mcp / proxy / cli 等），便于日志筛选与统计。
         project_id：项目归属（MCP 请求落 mcp_project_id 配置值；代理请求为空），
         用于按项目拆分统计用量。
+        retry_after：429 响应携带的 Retry-After 秒数（None 表示无头）；rate 分类
+        失败时写入冷却列（官方 Retry-After 优先，无头用 DEFAULT_RATE_COOLDOWN）。
         """
         now = time.time()
         conn = self._get_conn()
@@ -638,7 +793,19 @@ class KeyPool:
                 "UPDATE api_keys SET error_count=error_count+1, last_error=? WHERE masked=?",
                 (error_msg[:500], masked),
             )
-            if cat == "quota":
+            if cat == "rate":
+                # 429 限流：写入冷却列（仅 rate 分类写入；冷却中的 key 在选 key
+                # 路径被跳过，到期自动恢复——时间戳比较，无需后台任务）。
+                # 单调延长（MAX）：多进程并发收到 429 时，后写入的较短冷却不得
+                # 覆盖先写入的较长冷却（如进程 B 的无头 10s 覆盖进程 A 的 60s）。
+                # 冷却列保证 429 后跨进程避让，不保证选 key 瞬间的严格全局 RPM
+                # （令牌桶纯内存、选 key 与消费非跨进程原子，方案已拍板否决落库）。
+                cooldown = float(retry_after) if retry_after is not None and retry_after > 0 else DEFAULT_RATE_COOLDOWN
+                conn.execute(
+                    "UPDATE api_keys SET rate_limited_until=MAX(rate_limited_until, ?), rate_hit_count=rate_hit_count+1 WHERE masked=?",
+                    (now + cooldown, masked),
+                )
+            elif cat == "quota":
                 # 额度耗尽：移出轮询（下月自动恢复），请求层已自动切换其他 key
                 self.mark_exhausted(masked, f"quota: {error_msg[:200]}")
             elif cat == "auth":
@@ -717,7 +884,7 @@ class KeyPool:
                 err = str(e)
                 _log.warning("健康检查失败 masked=%s: %s", k.masked, err[:300])
                 return {"masked": k.masked, "alive": False, "error": err,
-                        "error_category": _classify_error(err),
+                        "error_category": _classify_error(err, e),
                         "latency_ms": round((time.time() - t0) * 1000)}
 
         results: list[dict] = []
@@ -842,10 +1009,18 @@ class KeyPool:
 
     # ── 聚合视图与异常识别 ────────────────────────────────────
     def get_aggregate(self) -> dict:
-        """全池聚合容量：剩余总积分、已用总积分、可用 key 数等。"""
+        """全池聚合容量：剩余总积分、已用总积分、可用 key 数等。
+
+        池级数值均为「各账号之和」语义（池内每 key 是独立 Tavily 账号）。
+        usage_pct 只对「有有效限额的 key」计算：无限额 key（credits_limit 与
+        plan_limit 均为 0，官方无上限）既不计入分子也不计入分母，避免
+        credits_used 计分子而 limit=0 不计分母导致 usage_pct 虚高（>100%）。
+        """
         keys = self.list_keys()
-        total_limit = sum(k.effective_limit for k in keys)
-        total_used = sum(k.credits_used for k in keys)
+        # 有有效限额的 key（effective_limit > 0）：聚合口径只覆盖这些账号
+        limited = [k for k in keys if k.effective_limit > 0]
+        total_limit = sum(k.effective_limit for k in limited)
+        total_used = sum(k.credits_used for k in limited)
         active = [k for k in keys if k.is_active and not k.is_exhausted]
         exhausted = [k for k in keys if k.is_exhausted]
         return {
@@ -919,6 +1094,8 @@ class KeyPool:
         规则（阈值见 config.anomaly_thresholds）：
         - exhausted        : is_exhausted（官方 usage >= limit，已触发 432）
         - near_exhausted   : 官方 usage_pct >= 90%
+        - budget_warning   : 月度预算已用 >= budget_warning_pct（默认 80%）
+        - budget_critical  : 月度预算已用 >= budget_critical_pct（默认 95%）
         - suspected_leak   : 官方 usage 明显大于本地累计 credits（差值 > leak_diff_credits）
         - high_error_rate  : 近 24h 错误率 > error_rate
         - stale            : active 但近 stale_days 天无本地调用
@@ -945,6 +1122,9 @@ class KeyPool:
         leak_diff = float(thresholds.get("leak_diff_credits", 50))
         stale_days = float(thresholds.get("stale_days", 7))
         slow_ratio = float(thresholds.get("slow_ratio", 2.0))
+        # 月度预算告警阈值（%）：官方 usage_pct >= warning 报 warning、>= critical 报 critical
+        budget_warning_pct = float(thresholds.get("budget_warning_pct", 80))
+        budget_critical_pct = float(thresholds.get("budget_critical_pct", 95))
         conn = self._get_conn()
         keys = self.list_keys()
         if not keys:
@@ -965,6 +1145,14 @@ class KeyPool:
             elif k.credits_limit > 0 and k.usage_pct >= 90:
                 flags.append("near_exhausted")
                 reasons.append(f"官方额度剩余 <10%（已用 {k.usage_pct:.1f}%）")
+            # 月度预算告警（per-key 独立账号语义）：仅对有效限额 key 判定；
+            # critical 优先于 warning（同一 key 不同时标两个预算标记）。
+            if k.effective_limit > 0 and k.usage_pct >= budget_critical_pct:
+                flags.append("budget_critical")
+                reasons.append(f"月度预算已用 {k.usage_pct:.1f}%（≥{budget_critical_pct:.0f}%）")
+            elif k.effective_limit > 0 and k.usage_pct >= budget_warning_pct:
+                flags.append("budget_warning")
+                reasons.append(f"月度预算已用 {k.usage_pct:.1f}%（≥{budget_warning_pct:.0f}%）")
             # suspected_leak：官方总用量扣除 research（其消耗只存在于官方 /usage，
             # 本地 response 日志永远记 0）后再与本地可对账积分比较，否则正常使用
             # research 也会被误判为泄露。
@@ -1190,15 +1378,123 @@ class KeyPool:
         self._invalidate_caches()
         return cur.rowcount
 
-    def project_stats(self, days: int = 1) -> dict[str, int]:
-        """近 N 天 request_log 按项目统计请求数（供 CLI audit，避免拉全量日志）。"""
+    def project_stats(self, days: int = 1) -> dict[str, dict]:
+        """近 N 天 request_log 按项目统计（供 CLI audit / 面板项目预算展示）。
+
+        返回 {project_id: {"requests": int, "credits": int}}：
+        - requests：项目全部请求数（成功 + 失败）
+        - credits ：成功请求消耗的积分（与用量趋势同口径：
+          SUM(CASE WHEN success=1 THEN credits_consumed ELSE 0 END)）
+        避免拉全量日志逐行统计。
+        """
         conn = self._get_conn()
         rows = conn.execute(
-            "SELECT project_id, COUNT(*) AS cnt FROM request_log "
+            "SELECT project_id, COUNT(*) AS cnt, "
+            "COALESCE(SUM(CASE WHEN success=1 THEN credits_consumed ELSE 0 END), 0) AS credits "
+            "FROM request_log "
             "WHERE project_id != '' AND created_at > ? GROUP BY project_id ORDER BY cnt DESC",
             (time.time() - max(1, int(days)) * 86400,),
         ).fetchall()
-        return {r["project_id"]: r["cnt"] for r in rows}
+        return {r["project_id"]: {"requests": r["cnt"], "credits": r["credits"]} for r in rows}
+
+    # ── 项目预算（P1-3 per-project 配额，本地检查模型）──────────
+    # 配置来源：config.project_budgets（dict：project_id → {"rpm": int,
+    # "daily_credits": int}，默认空 = 不限制）。project_id 是本地跨账号
+    # 分组标签（官方 X-Project-ID 的一 key 多项目语义与此相反，见 README）。
+    def _project_budgets(self) -> dict:
+        """读取项目预算配置（热刷新，与 endpoint_rpm 读法一致）。"""
+        cfg = get_settings_fresh().get("project_budgets") or {}
+        return cfg if isinstance(cfg, dict) else {}
+
+    @staticmethod
+    def _project_day_start() -> float:
+        """本地时区今日 0 点 unix 秒（与用量趋势的 localtime 口径一致）。"""
+        lt = time.localtime()
+        return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+
+    def project_budget_usage(self, project_id: str) -> dict:
+        """项目当前预算用量（纯只读，不写库）。
+
+        返回 {"daily_credits": int, "rpm": int}：
+        - daily_credits：今日（本地时区）成功请求消耗的积分
+        - rpm          ：近 60 秒窗口请求数（含失败，RPM 本身按请求数计）
+        """
+        conn = self._get_conn()
+        day = conn.execute(
+            "SELECT COALESCE(SUM(CASE WHEN success=1 THEN credits_consumed ELSE 0 END), 0) AS c "
+            "FROM request_log WHERE project_id=? AND created_at >= ?",
+            (project_id, self._project_day_start()),
+        ).fetchone()
+        rpm = conn.execute(
+            "SELECT COUNT(*) AS n FROM request_log WHERE project_id=? AND created_at > ?",
+            (project_id, time.time() - 60),
+        ).fetchone()
+        return {"daily_credits": int(day["c"] or 0), "rpm": int(rpm["n"] or 0)}
+
+    def check_project_budget(self, project_id: str) -> str | None:
+        """检查项目是否超出本地预算（纯只读检查，不写库、不发请求）。
+
+        调用点（mcp_server.py 请求入口）在项目请求前调用：返回 None = 放行；
+        返回 str = 拒绝原因（人类可读中文错误信息，可直接作为 API 错误返回）。
+
+        预算语义（config.project_budgets，project_id → {"rpm", "daily_credits"}）：
+        - daily_credits > 0 时：今日成功请求消耗积分 >= 该值 → 拒绝
+        - rpm > 0 时：近 60 秒窗口请求数 >= 该值 → 拒绝
+        - 两值均未配置（<=0）或项目未配置预算：一律放行（None）
+        """
+        budgets = self._project_budgets()
+        cfg = budgets.get(project_id or "")
+        if not isinstance(cfg, dict):
+            return None
+        try:
+            rpm = max(0, int(cfg.get("rpm") or 0))
+        except (TypeError, ValueError):
+            rpm = 0
+        try:
+            daily = max(0, int(cfg.get("daily_credits") or 0))
+        except (TypeError, ValueError):
+            daily = 0
+        if rpm <= 0 and daily <= 0:
+            return None  # 未配置任何限制
+        usage = self.project_budget_usage(project_id)
+        if daily > 0 and usage["daily_credits"] >= daily:
+            return (f"项目 {project_id} 当日积分预算已用尽"
+                    f"（{usage['daily_credits']}/{daily}，重置按本地自然日）")
+        if rpm > 0 and usage["rpm"] >= rpm:
+            return (f"项目 {project_id} 请求速率超限"
+                    f"（近60s {usage['rpm']} 次 ≥ 预算 {rpm} RPM）")
+        return None
+
+    def project_budgets_status(self) -> list[dict]:
+        """全部已配置预算项目的状态（配置 + 当前用量 + 是否超限），供面板展示。
+
+        返回 [{project_id, rpm, daily_credits, usage_rpm, usage_daily_credits, over_limit}]；
+        未配置预算的项目不在此列（不受限，无需展示）。
+        """
+        out: list[dict] = []
+        for pid, cfg in self._project_budgets().items():
+            if not isinstance(cfg, dict):
+                continue
+            try:
+                rpm = max(0, int(cfg.get("rpm") or 0))
+            except (TypeError, ValueError):
+                rpm = 0
+            try:
+                daily = max(0, int(cfg.get("daily_credits") or 0))
+            except (TypeError, ValueError):
+                daily = 0
+            if rpm <= 0 and daily <= 0:
+                continue
+            usage = self.project_budget_usage(pid)
+            out.append({
+                "project_id": pid,
+                "rpm": rpm,
+                "daily_credits": daily,
+                "usage_rpm": usage["rpm"],
+                "usage_daily_credits": usage["daily_credits"],
+                "over_limit": self.check_project_budget(pid) is not None,
+            })
+        return out
 
 
 def _mask(key: str) -> str:
@@ -1207,9 +1503,32 @@ def _mask(key: str) -> str:
     return key[:4] + "****" + key[-4:] if len(key) > 8 else "****"
 
 
-def _classify_error(err: str) -> str:
-    """把错误分类：auth(认证)/quota(额度耗尽)/rate(限流)/bad_request(客户端参数错误)/other(临时错误)。"""
+def _classify_error(err: str, exc: Exception | None = None) -> str:
+    """把错误分类：auth(认证)/quota(额度耗尽)/rate(限流)/bad_request(客户端参数错误)/other(临时错误)。
+
+    exc 为 SDK 异常时类型优先：tavily-python 对 HTTP 429 抛
+    UsageLimitExceededError（errors.py），其 detail 文案完全由官方响应决定
+    （tavily.py 只取 body 的 detail.error），可能不含 '429'/'rate limit'/
+    'too many requests' 等关键词——如 'usage limit exceeded' 会被字符串层的
+    quota 关键词误归 quota（进而 mark_exhausted 移出轮询）。按异常类型判定
+    与 status_code 语义一致，不受文案影响。
+    """
+    if exc is not None:
+        try:
+            from tavily.errors import UsageLimitExceededError
+
+            if isinstance(exc, UsageLimitExceededError):
+                return "rate"
+        except Exception:  # noqa: BLE001
+            pass
     e = (err or "").lower()
+    # rate 检查在 quota 之前：429（限流）的 detail 文案可能同时含 quota 关键词
+    # （如 'usage limit exceeded'），官方状态码语义 429 即限流，优先归 rate；
+    # 432/433 文案（'plan limit'/'paygo' 等）不含 rate 关键词，不受影响。
+    if any(s in e for s in (
+        "429", "rate limit", "too many requests", "blocked due to excessive",
+    )):
+        return "rate"
     if any(s in e for s in (
         "432", "433", "plan limit", "paygo", "usage limit",
         "exceeds your plan", "plan's set usage",
@@ -1220,10 +1539,6 @@ def _classify_error(err: str) -> str:
         "authentication", "api key",
     )):
         return "auth"
-    if any(s in e for s in (
-        "429", "rate limit", "too many requests", "blocked due to excessive",
-    )):
-        return "rate"
     # 客户端请求错误（HTTP 400/参数校验）：与 Key 健康无关，高错误率识别忽略
     if any(s in e for s in (
         "400", "bad request", "request validation failed",
@@ -1252,4 +1567,6 @@ def _apikey_to_dict(k: ApiKey) -> dict:
         "plan_limit": k.plan_limit,
         "research_usage": k.research_usage,
         "usage_synced_at": k.usage_synced_at,
+        "alias": k.alias,
+        "group_name": k.group_name,
     }

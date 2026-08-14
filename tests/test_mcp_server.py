@@ -14,12 +14,28 @@ from starlette.testclient import TestClient
 
 @pytest.fixture(autouse=True)
 def _isolate_research_keys(tmp_path, monkeypatch):
-    """隔离 research 任务映射：所有测试写入独立文件，避免污染真实 data/。"""
-    monkeypatch.setattr(mcp_server, "_RESEARCH_KEYS_PATH", tmp_path / "research_keys.json")
+    """隔离 research 任务存储：所有测试写入独立 SQLite，避免污染真实 data/。
+
+    research_store 单例替换为指向临时库的实例（关闭兼容迁移，避免把真实
+    data/ 的旧 JSON 导入临时库）；内存映射/看板缓存清空。
+    """
+    from research_store import ResearchStore
+
+    store = ResearchStore(db_path=str(tmp_path / "research_test.db"), migrate=False)
+    monkeypatch.setattr(mcp_server, "research_store", store)
     mcp_server._research_keys.clear()
     yield
     mcp_server._research_keys.clear()
     mcp_server._research_task_cache.clear()
+    store.close_all_connections()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_search_cache():
+    """隔离 search 响应缓存：每个测试独立，避免缓存命中跨测试串扰。"""
+    mcp_server._search_cache.clear()
+    yield
+    mcp_server._search_cache.clear()
 
 
 def _inner_app():
@@ -117,15 +133,15 @@ def test_bearer_auth_passes_through_lifespan(monkeypatch):
     assert events == ["start", "stop"]   # 关闭时正常退出 lifespan
 
 
-def test_save_research_key_trims_over_cap(tmp_path, monkeypatch):
-    """research_keys 映射超过 1000 条时裁剪最旧，保留最新（不静默无界增长）。"""
-    monkeypatch.setattr(mcp_server, "_RESEARCH_KEYS_PATH", tmp_path / "rk.json")
+def test_save_research_key_no_cap(tmp_path, monkeypatch):
+    """research 映射无 1000 条上限：SQLite 全量保留（旧 JSON 方案裁剪最旧）。"""
     mcp_server._research_keys.clear()
     for i in range(1005):
         mcp_server._save_research_key(f"rid-{i}", f"tvly-***{i}")
-    assert len(mcp_server._research_keys) == 1000
-    assert "rid-0" not in mcp_server._research_keys     # 最旧被裁剪
-    assert "rid-1004" in mcp_server._research_keys      # 最新保留
+    assert len(mcp_server._research_keys) == 1005
+    assert "rid-0" in mcp_server._research_keys      # 最旧保留（不再裁剪）
+    assert "rid-1004" in mcp_server._research_keys   # 最新保留
+    assert mcp_server.research_store.count_research_keys() == 1005
     mcp_server._research_keys.clear()
 
 
@@ -275,13 +291,25 @@ def test_tavily_research_wait_false_returns_request_id(monkeypatch):
 
 def test_tavily_research_status_tool(monkeypatch):
     class _C:
+        def __init__(self, key, **kwargs):
+            pass
+
         def get_research(self, request_id):
             return {"status": "completed", "content": "done"}
 
-    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_C(), "tvly-***"))
+    fake_key = ApiKey(
+        key="tvly-raw", masked="tvly-***", is_active=True, is_exhausted=False,
+        request_count=0, error_count=0, credits_used=0, credits_limit=0,
+        last_used_at=0.0, added_at=0.0, last_error="",
+    )
+    mcp_server._save_research_key("rid-1", "tvly-***")
+    monkeypatch.setattr(mcp_server.pool, "get_key", lambda masked: fake_key)
+    monkeypatch.setattr(mcp_server.pool, "rate_limit_remaining", lambda masked: 0.0)
+    monkeypatch.setattr(mcp_server, "TavilyClient", _C)
     monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
     out = json.loads(asyncio.run(mcp_server.tavily_research_status("rid-1")))
     assert out["status"] == "completed"
+    mcp_server._research_keys.clear()
 
 
 def test_norm_flag_string_true():
@@ -437,16 +465,14 @@ def test_logging_rotation(tmp_path, monkeypatch):
 
 
 def test_research_key_persists_across_reload(monkeypatch, tmp_path):
-    """request_id→masked 映射落盘，模拟重启后 _load_research_keys 可恢复。"""
-    fake_path = tmp_path / "research_keys.json"
-    monkeypatch.setattr(mcp_server, "_RESEARCH_KEYS_PATH", fake_path)
+    """request_id→masked 映射落 SQLite，模拟重启后 _load_research_keys 可恢复。"""
+    mcp_server._save_research_key("rid-persist", "tvly-persist***", {"input": "q"})
+    # 同步落库：保存后立即可从 store 读取
+    entry = mcp_server.research_store.get_research_key("rid-persist")
+    assert entry["masked"] == "tvly-persist***"
+    assert entry["params"]["input"] == "q"
 
-    mcp_server._save_research_key("rid-persist", "tvly-persist***")
-    # 写盘为延迟合并：显式冲刷（_flush_research_keys）后再断言落盘
-    mcp_server._flush_research_keys()
-    assert fake_path.exists()
-
-    # 模拟重启：清空内存后重新从磁盘加载
+    # 模拟重启：清空内存后重新从 SQLite 加载
     mcp_server._research_keys.clear()
     mcp_server._load_research_keys()
     assert (mcp_server._research_keys.get("rid-persist") or {}).get("masked") == "tvly-persist***"
@@ -454,38 +480,14 @@ def test_research_key_persists_across_reload(monkeypatch, tmp_path):
     mcp_server._research_keys.clear()
 
 
-def test_research_key_save_is_debounced(monkeypatch, tmp_path):
-    """research_keys 写盘延迟合并：多次保存不产生重复全量写盘。"""
-    import json as _json
-
-    class _FakePath:
-        """可记录 write_text 调用的假路径对象。"""
-        def __init__(self):
-            self.data: list[str] = []
-
-        def write_text(self, text, encoding="utf-8"):
-            self.data.append(text)
-
-        def exists(self):
-            return True
-
-        def read_text(self, encoding="utf-8"):
-            return "{}"
-
-        def __str__(self):
-            return "<fake>"
-
-    fake = _FakePath()
-    monkeypatch.setattr(mcp_server, "_RESEARCH_KEYS_PATH", fake)
+def test_research_key_save_writes_store_sync(monkeypatch, tmp_path):
+    """_save_research_key 同步写 SQLite：无需冲刷即可从 store 读取（取代延迟合并写盘）。"""
     mcp_server._save_research_key("rid-1", "tvly-1***")
     mcp_server._save_research_key("rid-2", "tvly-2***")
-    # 延迟合并窗口内未立即落盘
-    assert fake.data == []
-    # 冲刷后一次写盘包含两条
-    mcp_server._flush_research_keys()
-    assert len(fake.data) == 1
-    data = _json.loads(fake.data[0])
-    assert data["rid-1"]["masked"] == "tvly-1***" and data["rid-2"]["masked"] == "tvly-2***"
+    store = mcp_server.research_store
+    assert store.get_research_key("rid-1")["masked"] == "tvly-1***"
+    assert store.get_research_key("rid-2")["masked"] == "tvly-2***"
+    assert store.count_research_keys() == 2
     mcp_server._research_keys.clear()
 
 
@@ -1053,22 +1055,19 @@ def test_list_research_tasks_cache_and_cap(tmp_path, monkeypatch):
 
 
 def test_research_tasks_cache_persist(tmp_path, monkeypatch):
-    """终态任务摘要落盘：进行中任务不固化；落盘后可加载恢复。"""
-    cache_path = tmp_path / "research_tasks_cache.json"
-    monkeypatch.setattr(mcp_server, "_RESEARCH_TASKS_CACHE_PATH", cache_path)
+    """终态任务摘要落 SQLite：进行中任务不固化；落库后可加载恢复。"""
     mcp_server._research_task_cache.clear()
     mcp_server._research_task_cache["rid-done"] = (
         mcp_server.time.time(), {"status": "completed", "content": "报告摘要"}, None)
     mcp_server._research_task_cache["rid-running"] = (
         mcp_server.time.time(), {"status": "running", "content": "..."}, None)
     mcp_server._save_research_tasks_cache()
-    assert cache_path.exists()
-    data = json.loads(cache_path.read_text(encoding="utf-8"))
+    data = mcp_server.research_store.load_tasks_cache()
     assert "rid-done" in data
-    assert "rid-running" not in data          # 进行中任务不落盘
+    assert "rid-running" not in data          # 进行中任务不固化
     assert data["rid-done"]["content"] == "报告摘要"
 
-    # 清空内存后从落盘恢复
+    # 清空内存后从 SQLite 恢复
     mcp_server._research_task_cache.clear()
     mcp_server._load_research_tasks_cache()
     assert "rid-done" in mcp_server._research_task_cache
@@ -1079,15 +1078,12 @@ def test_research_tasks_cache_persist(tmp_path, monkeypatch):
 
 
 def test_research_tasks_cache_skips_stale_and_running(tmp_path, monkeypatch):
-    """落盘加载：过期终态与进行中任务均不加载。"""
-    cache_path = tmp_path / "research_tasks_cache.json"
-    monkeypatch.setattr(mcp_server, "_RESEARCH_TASKS_CACHE_PATH", cache_path)
+    """落库加载：过期终态与进行中任务均不加载。"""
     stale_ts = mcp_server.time.time() - mcp_server._RESEARCH_TASK_PERSIST_TTL - 10
-    data = {
-        "rid-stale": {"status": "completed", "content": "x", "ts": stale_ts},
-        "rid-running": {"status": "running", "content": "y", "ts": mcp_server.time.time()},
-    }
-    cache_path.write_text(json.dumps(data), encoding="utf-8")
+    mcp_server.research_store.save_tasks_cache({
+        "rid-stale": {"status": "completed", "content": "x", "error": "", "ts": stale_ts},
+        "rid-running": {"status": "running", "content": "y", "error": "", "ts": mcp_server.time.time()},
+    })
     mcp_server._research_task_cache.clear()
     mcp_server._load_research_tasks_cache()
     assert "rid-stale" not in mcp_server._research_task_cache   # 已过期
@@ -1096,11 +1092,10 @@ def test_research_tasks_cache_skips_stale_and_running(tmp_path, monkeypatch):
 
 
 def test_research_tasks_loaded_cache_hits_without_query(tmp_path, monkeypatch):
-    """落盘恢复的任务在看板中直接命中，不重新调官方 API。"""
-    cache_path = tmp_path / "research_tasks_cache.json"
-    monkeypatch.setattr(mcp_server, "_RESEARCH_TASKS_CACHE_PATH", cache_path)
-    data = {"rid-done": {"status": "completed", "content": "report", "ts": mcp_server.time.time()}}
-    cache_path.write_text(json.dumps(data), encoding="utf-8")
+    """落库恢复的任务在看板中直接命中，不重新调官方 API。"""
+    mcp_server.research_store.save_tasks_cache({
+        "rid-done": {"status": "completed", "content": "report", "error": "", "ts": mcp_server.time.time()},
+    })
     mcp_server._research_keys.clear()
     mcp_server._research_keys["rid-done"] = "tvly-1***"
     mcp_server._research_task_cache.clear()
@@ -1117,30 +1112,6 @@ def test_research_tasks_loaded_cache_hits_without_query(tmp_path, monkeypatch):
     assert tasks[0]["cached"] is True
     mcp_server._research_keys.clear()
     mcp_server._research_task_cache.clear()
-
-
-def test_load_research_keys_bom_compatible(tmp_path, monkeypatch):
-    """带 BOM 的 UTF-8 文件也能正确加载（某些编辑器/工具写 BOM，纯 utf-8 解析会抛异常回退空）。"""
-    fake_path = tmp_path / "research_keys_bom.json"
-    fake_path.write_bytes(b'\xef\xbb\xbf{"rid-bom": "tvly-bom***"}')  # UTF-8 with BOM
-    monkeypatch.setattr(mcp_server, "_RESEARCH_KEYS_PATH", fake_path)
-    mcp_server._research_keys.clear()
-    mcp_server._load_research_keys()
-    assert (mcp_server._research_keys.get("rid-bom") or {}).get("masked") == "tvly-bom***"
-    mcp_server._research_keys.clear()
-
-
-def test_load_research_keys_legacy_string_value(tmp_path, monkeypatch):
-    """旧格式（request_id→masked 字符串）文件归一为 {"masked", "params": {}}。"""
-    fake_path = tmp_path / "research_keys_legacy.json"
-    fake_path.write_text('{"rid-old": "tvly-old***"}', encoding="utf-8")
-    monkeypatch.setattr(mcp_server, "_RESEARCH_KEYS_PATH", fake_path)
-    mcp_server._research_keys.clear()
-    mcp_server._load_research_keys()
-    entry = mcp_server._research_keys.get("rid-old")
-    assert entry is not None and entry["masked"] == "tvly-old***"
-    assert entry["params"] == {}
-    mcp_server._research_keys.clear()
 
 
 def test_save_research_key_saves_params(tmp_path, monkeypatch):
@@ -1212,3 +1183,762 @@ def test_retry_research_task_impl_error(monkeypatch):
     assert r["ok"] is False
     assert "quota" in r.get("error", "")
     mcp_server._research_keys.clear()
+
+
+# ── P0：429 Retry-After 捕获链路（1.0）────────────────────────
+def test_retry_after_full_chain_extracts_official_header():
+    """_patch_error_headers → _retry_after 完整链路：mock 官方 429 带 Retry-After 头可提取。
+
+    官方响应头为 `Retry-After`（大写）；requests 的 Response.headers 是
+    CaseInsensitiveDict（大小写不敏感），`.get("retry-after")` 应能命中——
+    测试 mock 须用同构结构，否则无法模拟真实链路。SDK 抛的异常不带 headers，
+    必须经 patch 附着。
+    """
+    from requests.structures import CaseInsensitiveDict
+    from tavily.errors import UsageLimitExceededError
+
+    class _Resp:
+        status_code = 429
+        headers = CaseInsensitiveDict({"Retry-After": "7"})  # 官方大小写 + requests 同构
+
+        def raise_for_status(self):
+            raise RuntimeError("boom")
+
+    class _Client:
+        def _handle_error_response(self, response):
+            raise UsageLimitExceededError("429 Too Many Requests")
+
+    c = _Client()
+    mcp_server._patch_error_headers(c)
+    with pytest.raises(UsageLimitExceededError) as ei:
+        c._handle_error_response(_Resp())
+    assert mcp_server._retry_after(ei.value) == 7.0
+
+
+def test_retry_after_invalid_value_returns_none():
+    """retry-after 非法值（非数字）与缺失属性返回 None。"""
+    e = Exception("429")
+    e.retry_after = "abc"
+    assert mcp_server._retry_after(e) is None
+    assert mcp_server._retry_after(Exception("no attr")) is None
+
+
+def test_run_with_retry_passes_retry_after_to_record(monkeypatch):
+    """429 的 Retry-After 经 _record 透传给 record_request（供写入冷却列）。"""
+    calls = []
+
+    class _Bad:
+        def search(self, **kw):
+            e = Exception("429 Too Many Requests")
+            e.retry_after = 3.0
+            raise e
+
+    class _Good:
+        def search(self, **kw):
+            return {"results": [{"title": "t", "url": "u", "content": "c"}]}
+
+    state = {"calls": 0}
+
+    def fake_get_client(*a, **k):
+        state["calls"] += 1
+        return (_Bad(), "tvly-bad***") if state["calls"] == 1 else (_Good(), "tvly-good***")
+
+    monkeypatch.setattr(mcp_server, "_get_client", fake_get_client)
+    monkeypatch.setattr(mcp_server, "get_settings_fresh", lambda: {})
+    monkeypatch.setattr(mcp_server.pool, "record_request",
+                        lambda *a, **k: calls.append((a, k)) or None)
+    monkeypatch.setattr(mcp_server.time, "sleep", lambda s: None)
+    mcp_server._run_with_retry("search", lambda c: c.search(query="q"))
+    # retry_after 以位置参数透传（record_request 签名第 12 个位置参数）；
+    # 失败分支的 _record 应携带 3.0（成功分支为 None）
+    assert any(call[0][11] == 3.0 for call in calls)
+
+
+# ── P0-2：全池限流向上传递限流信号（1.2）────────────────────
+def test_run_with_retry_rate_limited_signal(monkeypatch):
+    """全池限流（RateLimitedError）：不触达 API，返回 429 语义错误 JSON + retry_after。"""
+    from key_pool import RateLimitedError
+
+    called = {"n": 0}
+
+    def fake_get_client(*a, **k):
+        raise RateLimitedError(12.5)
+
+    monkeypatch.setattr(mcp_server, "_get_client", fake_get_client)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: called.__setitem__("n", called["n"] + 1))
+    out = json.loads(mcp_server._run_with_retry("search", lambda c: c.search(query="q")))
+    assert called["n"] == 0  # 未触达任何请求/记录
+    assert "error" in out
+    assert out.get("retry_after") == 12.5
+
+
+def test_research_impl_rate_limited_signal(monkeypatch):
+    """research 提交路径同样捕获 RateLimitedError，返回 retry_after（不误报池空）。"""
+    from key_pool import RateLimitedError
+
+    def fake_get_client(*a, **k):
+        raise RateLimitedError(8.0)
+
+    monkeypatch.setattr(mcp_server, "_get_client", fake_get_client)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    out = json.loads(mcp_server._research_impl("q", "mini", "numbered", None, None, False, None, 2.0))
+    assert out.get("retry_after") == 8.0
+
+
+def test_research_impl_project_budget_rejected(monkeypatch):
+    """research 提交受 per-project 本地预算拦截：拒绝时不取 key、不提交、不记账。"""
+    state = {"get_client_calls": 0}
+
+    def fake_get_client(*a, **k):
+        state["get_client_calls"] += 1
+        return object(), "tvly-x***"
+
+    monkeypatch.setattr(mcp_server, "_get_client", fake_get_client)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    monkeypatch.setattr(mcp_server.pool, "check_project_budget",
+                        lambda pid: "项目 p 当日积分预算已用尽（500/500）")
+    monkeypatch.setattr(mcp_server, "get_settings_fresh", lambda: {"mcp_project_id": "p"})
+    out = json.loads(mcp_server._research_impl("q", "mini", "numbered", None, None, False, None, 2.0))
+    assert "预算已用尽" in out.get("error", "")
+    assert state["get_client_calls"] == 0  # 拒绝路径不取 key
+
+
+# ── P0-1 附带修：429 无 Retry-After 头也换 key（1.4）──────────
+def test_run_with_retry_rate_without_header_switches_key(monkeypatch):
+    """429 无 Retry-After 头：按保守默认冷却走换 key 流程，不再直接失败。"""
+    state = {"calls": 0}
+
+    class _Bad:
+        def search(self, **kw):
+            raise Exception("429 Too Many Requests")  # 无 retry_after 属性（无头）
+
+    class _Good:
+        def search(self, **kw):
+            return {"results": [{"title": "t", "url": "u", "content": "c"}]}
+
+    def fake_get_client(*a, **k):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return _Bad(), "tvly-bad***"
+        return _Good(), "tvly-good***"
+
+    monkeypatch.setattr(mcp_server, "_get_client", fake_get_client)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    out = json.loads(mcp_server._run_with_retry("search", lambda c: c.search(query="q")))
+    assert state["calls"] == 2  # 换 key 重试成功
+    assert out["results"][0]["title"] == "t"
+
+
+def test_run_with_retry_rate_without_header_final_error_has_default_retry_after(monkeypatch):
+    """429 无头且所有 key 均限流：最终错误携带默认冷却 retry_after（代理可映射头）。"""
+    state = {"calls": 0}
+
+    class _Bad:
+        def search(self, **kw):
+            raise Exception("429 Too Many Requests")
+
+    def fake_get_client(*a, **k):
+        state["calls"] += 1
+        return _Bad(), f"tvly-{state['calls']}***"
+
+    monkeypatch.setattr(mcp_server, "_get_client", fake_get_client)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    out = json.loads(mcp_server._run_with_retry("search", lambda c: c.search(query="q")))
+    assert state["calls"] == 3
+    assert out.get("retry_after") == mcp_server.DEFAULT_RATE_COOLDOWN
+
+
+# ── P0 复查：SDK 429 异常类型优先分类（审查项 7）──────────────
+def test_run_with_retry_sdk_usage_limit_exceeded_is_rate(monkeypatch):
+    """SDK 429（UsageLimitExceededError，detail 无 429 关键词）归 rate：换 key 而非误标 quota。"""
+    from tavily.errors import UsageLimitExceededError
+
+    state = {"calls": 0}
+
+    class _Bad:
+        def search(self, **kw):
+            raise UsageLimitExceededError("usage limit exceeded")  # 文案无 429/rate limit 关键词
+
+    class _Good:
+        def search(self, **kw):
+            return {"results": [{"title": "t", "url": "u", "content": "c"}]}
+
+    def fake_get_client(*a, **k):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return _Bad(), "tvly-bad***"
+        return _Good(), "tvly-good***"
+
+    monkeypatch.setattr(mcp_server, "_get_client", fake_get_client)
+    records = []
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: records.append((a, k)) or None)
+    out = json.loads(mcp_server._run_with_retry("search", lambda c: c.search(query="q")))
+    assert state["calls"] == 2  # rate 分类 → 换 key 重试成功（若误归 quota 也换 key，但会标记 exhausted）
+    assert out["results"][0]["title"] == "t"
+    # 失败记录：错误消息已归一（含 HTTP 429 标记），保证 record_request 字符串分类一致
+    fail_msgs = [call[0][5] for call in records if call[0][3] is False]
+    assert fail_msgs and "(HTTP 429)" in fail_msgs[0]
+
+
+# ── P0 复查：research 提交长 429 换 key + 每次 429 记账（审查项 3/4）──
+def test_research_impl_long_rate_switches_key(monkeypatch):
+    """research 提交长 429（>=5s）：切换其他 key 重试成功（不再直接失败）。"""
+    state = {"calls": 0}
+
+    class _Bad:
+        def research(self, **kw):
+            e = Exception("429 Too Many Requests")
+            e.retry_after = 10.0
+            raise e
+
+    class _Good:
+        def research(self, **kw):
+            return {"request_id": "rid-ok"}
+
+        def get_research(self, request_id):
+            return {"status": "completed", "content": "x"}
+
+    def fake_get_client(*a, **k):
+        state["calls"] += 1
+        return (_Bad(), "tvly-bad***") if state["calls"] == 1 else (_Good(), "tvly-good***")
+
+    monkeypatch.setattr(mcp_server, "_get_client", fake_get_client)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    out = json.loads(mcp_server._research_impl("q", "mini", "numbered", None, None, False, None, 2.0))
+    assert state["calls"] == 2
+    assert out["request_id"] == "rid-ok"
+
+
+def test_research_impl_long_rate_then_rate_limited(monkeypatch):
+    """换 key 后全池限流：返回 retry_after（RateLimitedError 捕获），不吞信号。"""
+    from key_pool import RateLimitedError
+
+    state = {"calls": 0}
+
+    class _Bad:
+        def research(self, **kw):
+            e = Exception("429 Too Many Requests")
+            e.retry_after = 10.0
+            raise e
+
+    def fake_get_client(*a, **k):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return _Bad(), "tvly-bad***"
+        raise RateLimitedError(25.0)
+
+    monkeypatch.setattr(mcp_server, "_get_client", fake_get_client)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    out = json.loads(mcp_server._research_impl("q", "mini", "numbered", None, None, False, None, 2.0))
+    assert state["calls"] == 2
+    assert out.get("retry_after") == 25.0
+
+
+def test_research_impl_each_rate_records(monkeypatch):
+    """research 提交每次 429 都记账（含冷却写入）：短等待重试前 _record 已携带 retry_after。"""
+    calls = []
+    sleeps = []
+
+    class _C:
+        def __init__(self):
+            self.n = 0
+
+        def research(self, **kw):
+            self.n += 1
+            if self.n == 1:
+                e = Exception("429 Too Many Requests")
+                e.retry_after = 2.0
+                raise e
+            return {"request_id": "rid-ok"}
+
+        def get_research(self, request_id):
+            return {"status": "completed", "content": "x"}
+
+    client = _C()
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (client, "tvly-***"))
+    monkeypatch.setattr(mcp_server, "_record",
+                        lambda *a, **k: calls.append((a, k)) or None)
+    monkeypatch.setattr(mcp_server.time, "sleep", lambda s: sleeps.append(s))
+    out = json.loads(mcp_server._research_impl("q", "mini", "numbered", None, None, False, None, 2.0))
+    assert out["request_id"] == "rid-ok"
+    # 短等待同 key 重试：第一次 sleep 即 429 的 2s（后续可能有 research_keys
+    # 写盘线程的 debounce sleep(1.0) 混入，只断言 2s 等待确实发生）
+    assert sleeps and sleeps[0] == 2.0 and 2.0 in sleeps
+    # 429 在等待前已记账：失败记录（第 1 条）携带 retry_after（关键词参数）；成功后也记账
+    assert len(calls) == 2
+    assert calls[0][0][3] is False  # 失败
+    assert calls[0][1].get("retry_after") == 2.0  # retry_after 经关键词透传
+    assert calls[1][0][3] is True  # 成功记录
+
+
+# ── P1 复查：research 状态轮询限流信号（审查项 5）─────────────
+def test_research_status_rate_limited_signal(monkeypatch):
+    """tavily_research_status 全池限流（RateLimitedError）：返回 retry_after 而非通用错误。"""
+    from key_pool import RateLimitedError
+
+    def fake_query(rid, pinned="", timeout=None):
+        raise RateLimitedError(20.0)
+
+    monkeypatch.setattr(mcp_server, "_query_research_status", fake_query)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    out = json.loads(asyncio.run(mcp_server.tavily_research_status("rid-1")))
+    assert "error" in out
+    assert out.get("retry_after") == 20.0
+
+
+# ── P1 复查：pinned key 冷却检查（审查项 6）────────────────────
+def test_research_status_pinned_key_cooldown(monkeypatch):
+    """pinned key 处于 429 冷却：status 查询返回限流信号（携带剩余冷却），不发请求。"""
+    fake_key = ApiKey(
+        key="tvly-pinned-raw", masked="tvly-pinned***", is_active=True, is_exhausted=False,
+        request_count=0, error_count=0, credits_used=0, credits_limit=0,
+        last_used_at=0.0, added_at=0.0, last_error="",
+    )
+    monkeypatch.setattr(mcp_server.pool, "get_key", lambda masked: fake_key)
+    monkeypatch.setattr(mcp_server.pool, "rate_limit_remaining", lambda masked: 15.0)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    mcp_server._research_keys.clear()
+    mcp_server._research_keys["rid-cool"] = {"masked": "tvly-pinned***", "params": {}}
+    out = json.loads(asyncio.run(mcp_server.tavily_research_status("rid-cool")))
+    assert "error" in out
+    assert out.get("retry_after") == 15.0
+    mcp_server._research_keys.clear()
+
+
+# ── P1-1：search 响应缓存（命中不记账）────────────────────────
+def test_tavily_search_cache_hit_skips_api_record_and_bucket(monkeypatch):
+    """命中缓存：不调官方 client、不写 request_log（不记账）、不取 key（不消费令牌桶）。"""
+    calls = {"client": 0, "get_client": 0, "record": 0}
+
+    class _C:
+        def search(self, **kw):
+            calls["client"] += 1
+            return {"query": kw["query"], "results": [{"title": "t", "url": "u", "content": "c"}]}
+
+    monkeypatch.setattr(
+        mcp_server, "_get_client",
+        lambda *a, **k: calls.__setitem__("get_client", calls["get_client"] + 1) or (_C(), "tvly-***"),
+    )
+    monkeypatch.setattr(
+        mcp_server, "_record",
+        lambda *a, **k: calls.__setitem__("record", calls["record"] + 1) or None,
+    )
+
+    first = json.loads(asyncio.run(mcp_server.tavily_search("cache-hit-probe")))
+    assert calls["client"] == 1 and calls["record"] == 1
+    second = json.loads(asyncio.run(mcp_server.tavily_search("cache-hit-probe")))
+    assert second == first                     # 命中返回缓存值
+    assert calls["client"] == 1                # 未再调官方 API
+    assert calls["record"] == 1                # 未再记账（不写 request_log）
+    assert calls["get_client"] == 1            # 未再取 key（不消费本地令牌桶）
+
+
+def test_tavily_search_cache_parameters_do_not_share(monkeypatch):
+    """参数不同不串缓存：不同 query/参数各自调官方；相同参数命中。"""
+    calls = {"client": 0}
+
+    class _C:
+        def search(self, **kw):
+            calls["client"] += 1
+            return {"query": kw["query"], "results": [], "max_results": kw.get("max_results")}
+
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_C(), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    asyncio.run(mcp_server.tavily_search("cache-q-a"))
+    asyncio.run(mcp_server.tavily_search("cache-q-a", max_results=10))
+    asyncio.run(mcp_server.tavily_search("cache-q-b"))
+    assert calls["client"] == 3
+    asyncio.run(mcp_server.tavily_search("cache-q-a"))                  # 命中第 1 条
+    asyncio.run(mcp_server.tavily_search("cache-q-a", max_results=10))  # 命中第 2 条
+    assert calls["client"] == 3
+    asyncio.run(mcp_server.tavily_search("cache-q-b", max_results=10))  # 新参数 → miss
+    assert calls["client"] == 4
+    asyncio.run(mcp_server.tavily_search("cache-q-b"))                  # 命中第 3 条
+    assert calls["client"] == 4
+
+
+def test_tavily_search_cache_ttl_policy():
+    """TTL 策略：常规 60s；news/finance 或日期区间 10s（时效敏感短缓存）。"""
+    assert mcp_server._search_cache_ttl({"query": "q", "topic": "general"}) == 60.0
+    assert mcp_server._search_cache_ttl({"query": "q", "topic": "news"}) == 10.0
+    assert mcp_server._search_cache_ttl({"query": "q", "topic": "finance"}) == 10.0
+    assert mcp_server._search_cache_ttl({"query": "q", "topic": "News"}) == 10.0
+    assert mcp_server._search_cache_ttl({"query": "q", "time_range": "day"}) == 10.0
+    assert mcp_server._search_cache_ttl({"query": "q", "start_date": "2026-01-01"}) == 10.0
+    assert mcp_server._search_cache_ttl({"query": "q", "end_date": "2026-01-02"}) == 10.0
+    # 未带 topic/日期：常规 TTL
+    assert mcp_server._search_cache_ttl({"query": "q"}) == 60.0
+
+
+def test_tavily_search_cache_expires_and_refetches(monkeypatch):
+    """TTL 过期后重新请求官方（常规 60s / 时效敏感 10s，过期前命中）。"""
+    import cache as cache_mod
+
+    fake = {"now": 1000.0}
+    monkeypatch.setattr(cache_mod.time, "monotonic", lambda: fake["now"])
+    calls = {"n": 0}
+
+    class _C:
+        def search(self, **kw):
+            calls["n"] += 1
+            return {"query": kw["query"], "results": []}
+
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_C(), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    # 常规：60s TTL 内命中，过期后重新请求
+    asyncio.run(mcp_server.tavily_search("cache-expire-probe"))
+    assert calls["n"] == 1
+    fake["now"] += 30.0
+    asyncio.run(mcp_server.tavily_search("cache-expire-probe"))
+    assert calls["n"] == 1          # 未过期 → 命中
+    fake["now"] += 35.0             # 累计 65s > 60s TTL
+    asyncio.run(mcp_server.tavily_search("cache-expire-probe"))
+    assert calls["n"] == 2          # 过期 → 重新请求官方
+    # 时效敏感：topic=news 10s TTL 内命中，过期后重新请求
+    asyncio.run(mcp_server.tavily_search("cache-expire-news", topic="news"))
+    assert calls["n"] == 3
+    fake["now"] += 9.0
+    asyncio.run(mcp_server.tavily_search("cache-expire-news", topic="news"))
+    assert calls["n"] == 3          # 未过期 → 命中
+    fake["now"] += 2.0              # 累计 11s > 10s TTL
+    asyncio.run(mcp_server.tavily_search("cache-expire-news", topic="news"))
+    assert calls["n"] == 4          # 过期 → 重新请求官方
+
+
+def test_tavily_search_cache_news_hit_short_ttl(monkeypatch):
+    """时效敏感场景（news）在 TTL 内同样命中缓存，不调官方。"""
+    calls = {"client": 0}
+
+    class _C:
+        def search(self, **kw):
+            calls["client"] += 1
+            return {"query": kw["query"], "results": [], "topic": kw.get("topic")}
+
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_C(), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    asyncio.run(mcp_server.tavily_search("cache-news-probe", topic="news"))
+    assert calls["client"] == 1
+    out = json.loads(asyncio.run(mcp_server.tavily_search("cache-news-probe", topic="news")))
+    assert out["topic"] == "news"
+    assert calls["client"] == 1
+
+
+def test_tavily_search_cache_error_response_not_stored(monkeypatch):
+    """错误响应不写缓存：后续同参数请求仍会重试官方（不会返回过期错误）。"""
+    state = {"mode": "error"}
+
+    class _C:
+        def search(self, **kw):
+            if state["mode"] == "error":
+                raise Exception("432 plan limit exceeded")
+            return {"query": kw["query"], "results": []}
+
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_C(), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    out1 = json.loads(asyncio.run(mcp_server.tavily_search("cache-flaky")))
+    assert "error" in out1
+    state["mode"] = "ok"
+    out2 = json.loads(asyncio.run(mcp_server.tavily_search("cache-flaky")))
+    assert "error" not in out2      # 未命中错误缓存，重新请求成功
+
+
+# ── P2-4.4：死路回退改明确报错（pinned key 不可用 / 无映射）──────
+def test_query_research_status_pinned_key_unavailable_raises(monkeypatch):
+    """pinned key 不可用（删除/停用/耗尽）：抛 ResearchKeyUnavailableError，不再池回退。"""
+    monkeypatch.setattr(mcp_server.pool, "get_key", lambda masked: None)
+    with pytest.raises(mcp_server.ResearchKeyUnavailableError):
+        mcp_server._query_research_status("rid-x", "tvly-gone***")
+
+
+def test_query_research_status_pinned_inactive_raises(monkeypatch):
+    """pinned key 停用/耗尽：抛 ResearchKeyUnavailableError。"""
+    dead = ApiKey(
+        key="tvly-dead-raw", masked="tvly-dead***", is_active=False, is_exhausted=False,
+        request_count=0, error_count=0, credits_used=0, credits_limit=0,
+        last_used_at=0.0, added_at=0.0, last_error="",
+    )
+    monkeypatch.setattr(mcp_server.pool, "get_key", lambda masked: dead)
+    with pytest.raises(mcp_server.ResearchKeyUnavailableError):
+        mcp_server._query_research_status("rid-x", "tvly-dead***")
+
+
+def test_query_research_status_no_mapping_raises(monkeypatch):
+    """无映射（未知 request_id）：抛 ResearchTaskNotFoundError（无法确定查询用 key）。"""
+    with pytest.raises(mcp_server.ResearchTaskNotFoundError):
+        mcp_server._query_research_status("rid-unknown", "")
+
+
+def test_tavily_research_status_pinned_unavailable_error(monkeypatch):
+    """MCP status：pinned key 不可用 → 明确错误 JSON（含 request_id），非 500/回退。"""
+    monkeypatch.setattr(mcp_server.pool, "get_key", lambda masked: None)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    mcp_server._research_keys.clear()
+    mcp_server._research_keys["rid-gone"] = {"masked": "tvly-gone***", "params": {}}
+    out = json.loads(asyncio.run(mcp_server.tavily_research_status("rid-gone")))
+    assert "error" in out
+    assert "已不可用" in out["error"]
+    assert out["request_id"] == "rid-gone"
+    mcp_server._research_keys.clear()
+
+
+def test_tavily_research_status_no_mapping_error(monkeypatch):
+    """MCP status：无映射 → 明确错误（未找到提交记录），不再回退池轮询。"""
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    mcp_server._research_keys.clear()
+    out = json.loads(asyncio.run(mcp_server.tavily_research_status("rid-nomap")))
+    assert "error" in out
+    assert "未找到" in out["error"]
+    assert out["request_id"] == "rid-nomap"
+    mcp_server._research_keys.clear()
+
+
+def test_tavily_research_status_pinned_cooldown_still_rate_limited(monkeypatch):
+    """4.4 边界：pinned key 冷却中仍返回 RateLimitedError 信号（P0 行为保留）。"""
+    fake_key = ApiKey(
+        key="tvly-cool-raw", masked="tvly-cool***", is_active=True, is_exhausted=False,
+        request_count=0, error_count=0, credits_used=0, credits_limit=0,
+        last_used_at=0.0, added_at=0.0, last_error="",
+    )
+    monkeypatch.setattr(mcp_server.pool, "get_key", lambda masked: fake_key)
+    monkeypatch.setattr(mcp_server.pool, "rate_limit_remaining", lambda masked: 9.0)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    mcp_server._research_keys.clear()
+    mcp_server._research_keys["rid-cool2"] = {"masked": "tvly-cool***", "params": {}}
+    out = json.loads(asyncio.run(mcp_server.tavily_research_status("rid-cool2")))
+    assert "error" in out
+    assert out.get("retry_after") == 9.0
+    mcp_server._research_keys.clear()
+
+
+# ── P2-4.3：流中断回收（wait=True 轮询中断不放弃、不重新提交）────
+def test_research_wait_true_poll_interrupt_recovers(monkeypatch):
+    """轮询中断（connection reset）：不重新提交（不重复调 research），退避后继续
+    用同一 key 轮询回收结果，返回附 poll_interrupted 提示。"""
+    state = {"submits": 0, "polls": 0}
+
+    class _C:
+        def __init__(self, key, **kwargs):
+            self._key = key
+
+        def research(self, **kw):
+            if kw.get("stream"):
+                raise ConnectionError("stream submit failed")  # 走回退「提交+轮询」
+            state["submits"] += 1
+            return {"request_id": "rid-poll"}
+
+        def get_research(self, request_id):
+            state["polls"] += 1
+            if state["polls"] == 1:
+                raise ConnectionError("connection reset by peer")
+            if state["polls"] == 2:
+                return {"status": "running"}
+            return {"status": "completed", "content": "done"}
+
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_C("tvly-raw"), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "TavilyClient", _C)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    monkeypatch.setattr(mcp_server, "_classify_error", lambda err, exc=None: "other")
+    monkeypatch.setattr(mcp_server, "_retry_after", lambda e: None)
+    out = json.loads(asyncio.run(mcp_server.tavily_research(
+        "q", wait=True, timeout=1, poll_interval=0)))
+    assert out["status"] == "completed"
+    assert out["content"] == "done"
+    assert out.get("poll_interrupted") is True
+    assert state["submits"] == 1            # 未重新提交（无双倍消耗）
+    assert state["polls"] >= 3              # 中断后继续轮询回收
+    # 提交映射已落库：可再用 tavily_research_status 查询
+    entry = mcp_server.research_store.get_research_key("rid-poll")
+    assert entry is not None and entry["masked"] == "tvly-***"
+
+
+def test_research_wait_true_poll_rate_limited_continues(monkeypatch):
+    """轮询遇 429（短 Retry-After）：退避后继续轮询回收，不放弃。"""
+    state = {"polls": 0}
+
+    class _C:
+        def __init__(self, key, **kwargs):
+            self._key = key
+
+        def research(self, **kw):
+            if kw.get("stream"):
+                raise ConnectionError("stream submit failed")
+            return {"request_id": "rid-rl-poll"}
+
+        def get_research(self, request_id):
+            state["polls"] += 1
+            if state["polls"] == 1:
+                exc = Exception("Your request has been blocked due to excessive requests.")
+                exc.retry_after = 0.01
+                raise exc
+            return {"status": "completed", "content": "recovered"}
+
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_C("tvly-raw"), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "TavilyClient", _C)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    monkeypatch.setattr(mcp_server, "_classify_error", lambda err, exc=None: "rate")
+    out = json.loads(asyncio.run(mcp_server.tavily_research(
+        "q", wait=True, timeout=1, poll_interval=0)))
+    assert out["status"] == "completed"
+    assert out["content"] == "recovered"
+    assert state["polls"] == 2
+
+
+def test_research_wait_true_poll_deterministic_failure_stops(monkeypatch):
+    """轮询遇确定性失败（auth：key 失效）：立即停止轮询返回明确错误（request_id
+    已落库可回收），不再空转。"""
+    state = {"polls": 0}
+
+    class _C:
+        def __init__(self, key, **kwargs):
+            self._key = key
+
+        def research(self, **kw):
+            if kw.get("stream"):
+                raise ConnectionError("stream submit failed")
+            return {"request_id": "rid-auth-poll"}
+
+        def get_research(self, request_id):
+            state["polls"] += 1
+            raise Exception("Unauthorized: invalid api key")
+
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_C("tvly-raw"), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "TavilyClient", _C)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    monkeypatch.setattr(mcp_server, "_classify_error", lambda err, exc=None: "auth")
+    out = json.loads(asyncio.run(mcp_server.tavily_research(
+        "q", wait=True, timeout=1, poll_interval=0)))
+    assert "error" in out
+    assert out["request_id"] == "rid-auth-poll"
+    assert state["polls"] == 1            # 立即停止，不继续轮询
+
+
+# ── P1-3：per-project 配额（MCP 调用点预算检查）────────────────
+def test_tavily_search_project_budget_rejected(monkeypatch):
+    """项目预算超限（daily_credits）：返回 {"error": reason}，不取 key、不发请求、不记账。"""
+    calls = {"get_client": 0, "record": 0}
+    monkeypatch.setattr(
+        mcp_server.pool, "check_project_budget",
+        lambda pid: f"项目 {pid} 当日积分预算已用尽（10/10，重置按本地自然日）",
+    )
+    monkeypatch.setattr(mcp_server, "get_settings_fresh", lambda: {"mcp_project_id": "proj-daily"})
+    monkeypatch.setattr(
+        mcp_server, "_get_client",
+        lambda *a, **k: calls.__setitem__("get_client", calls["get_client"] + 1) or (object(), "tvly-***"),
+    )
+    monkeypatch.setattr(
+        mcp_server, "_record",
+        lambda *a, **k: calls.__setitem__("record", calls["record"] + 1) or None,
+    )
+    out = json.loads(asyncio.run(mcp_server.tavily_search("budget-probe")))
+    assert "error" in out
+    assert "积分预算已用尽" in out["error"]
+    assert calls["get_client"] == 0   # 未取 key（不消费令牌桶）
+    assert calls["record"] == 0       # 未记账（拒绝不写 request_log）
+
+
+def test_tavily_search_project_budget_rpm_rejected(monkeypatch):
+    """rpm 预算超限同样拒绝（近 60s 请求数 ≥ 预算）。"""
+    monkeypatch.setattr(
+        mcp_server.pool, "check_project_budget",
+        lambda pid: f"项目 {pid} 请求速率超限（近60s 30 次 ≥ 预算 20 RPM）",
+    )
+    monkeypatch.setattr(mcp_server, "get_settings_fresh", lambda: {"mcp_project_id": "proj-rpm"})
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_FakeSearchClient(), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    out = json.loads(asyncio.run(mcp_server.tavily_search("budget-rpm-probe")))
+    assert "error" in out
+    assert "RPM" in out["error"]
+
+
+def test_tavily_search_project_budget_pass(monkeypatch):
+    """预算未超限（None）：正常放行发请求。"""
+    monkeypatch.setattr(mcp_server.pool, "check_project_budget", lambda pid: None)
+    monkeypatch.setattr(mcp_server, "get_settings_fresh", lambda: {"mcp_project_id": "proj-ok"})
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_FakeSearchClient(), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    out = json.loads(asyncio.run(mcp_server.tavily_search("budget-ok-probe")))
+    assert out["results"][0]["title"] == "t"
+
+
+def test_tavily_search_project_budget_skipped_when_no_project(monkeypatch):
+    """project_id 为空（未配置 mcp_project_id）：跳过预算检查。"""
+    calls = {"budget": 0}
+    monkeypatch.setattr(mcp_server, "get_settings_fresh", lambda: {"mcp_project_id": ""})
+    monkeypatch.setattr(
+        mcp_server.pool, "check_project_budget",
+        lambda pid: calls.__setitem__("budget", calls["budget"] + 1) or "不应被调用",
+    )
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_FakeSearchClient(), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    out = json.loads(asyncio.run(mcp_server.tavily_search("budget-skip-probe")))
+    assert "error" not in out
+    assert calls["budget"] == 0  # 未检查预算
+
+
+def test_tavily_search_cache_hit_ignores_project_budget(monkeypatch):
+    """缓存命中不受预算拦截：命中未产生官方消耗（不记账），按「命中不记账」语义不应被拒。"""
+    calls = {"client": 0, "budget": 0}
+
+    class _C:
+        def search(self, **kw):
+            calls["client"] += 1
+            return {"query": kw["query"], "results": []}
+
+    monkeypatch.setattr(mcp_server, "_get_client", lambda *a, **k: (_C(), "tvly-***"))
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    monkeypatch.setattr(mcp_server, "get_settings_fresh", lambda: {"mcp_project_id": "proj-1"})
+    monkeypatch.setattr(
+        mcp_server.pool, "check_project_budget",
+        lambda pid: calls.__setitem__("budget", calls["budget"] + 1) or None,
+    )
+    first = json.loads(asyncio.run(mcp_server.tavily_search("budget-cache-probe")))
+    assert "error" not in first
+    assert calls["budget"] == 1
+    # 预算此后超限：缓存命中仍返回结果（命中不消耗预算、不受拦截、不再检查）
+    monkeypatch.setattr(
+        mcp_server.pool, "check_project_budget",
+        lambda pid: calls.__setitem__("budget", calls["budget"] + 1)
+        or f"项目 {pid} 当日积分预算已用尽（10/10，重置按本地自然日）",
+    )
+    second = json.loads(asyncio.run(mcp_server.tavily_search("budget-cache-probe")))
+    assert "error" not in second
+    assert second == first
+    assert calls["budget"] == 1   # 命中路径未再检查预算
+    assert calls["client"] == 1   # 未再调官方
+
+
+def test_run_with_retry_passes_project_id_to_get_client(monkeypatch):
+    """project_id 透传：代理传 ""、MCP 归一化为配置值，都传给 _get_client。"""
+    got = []
+
+    def fake_get_client(endpoint="search", project_id=None):
+        got.append(project_id)
+        return _FakeSearchClient(), "tvly-***"
+
+    monkeypatch.setattr(mcp_server, "_get_client", fake_get_client)
+    monkeypatch.setattr(mcp_server, "_record", lambda *a, **k: None)
+    monkeypatch.setattr(mcp_server, "get_settings_fresh", lambda: {"mcp_project_id": "proj-1"})
+    monkeypatch.setattr(mcp_server.pool, "check_project_budget", lambda pid: None)
+    mcp_server._run_with_retry("search", lambda c: c.search(query="q"), project_id="")
+    mcp_server._run_with_retry("search", lambda c: c.search(query="q"))
+    assert got == ["", "proj-1"]
+
+
+def test_client_for_project_id_consistency(monkeypatch):
+    """口径统一：MCP 路径注入配置 project_id；代理显式传 "" 不注入 X-Project-ID。"""
+    captured = {}
+
+    class _C:
+        def __init__(self, key, **kwargs):
+            captured["project_id"] = kwargs.get("project_id")
+
+    monkeypatch.setattr(mcp_server, "TavilyClient", _C)
+    monkeypatch.setattr(mcp_server, "get_settings_fresh", lambda: {"mcp_project_id": "proj-1"})
+    monkeypatch.setattr(mcp_server, "_apply_default_timeout", lambda c: None)
+    monkeypatch.setattr(mcp_server, "_patch_error_headers", lambda c: None)
+    mcp_server._client_for("tvly-raw")            # MCP 路径：未显式传 → 注入配置
+    assert captured["project_id"] == "proj-1"
+    mcp_server._client_for("tvly-raw", "")        # 代理路径：显式空 → 不注入
+    assert captured["project_id"] is None
+    mcp_server._client_for("tvly-raw", "proj-x")  # 显式非空 → 按传入值注入
+    assert captured["project_id"] == "proj-x"

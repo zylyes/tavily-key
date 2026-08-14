@@ -90,6 +90,9 @@ async def api_restore(request: Request):
         mcp_manager.stop()
         proxy_manager.stop()
         pool.close_all_connections()
+        # research 存储与 KeyPool 共用同一 SQLite 文件，同样需先释放句柄
+        from mcp_server import research_store
+        research_store.close_all_connections()
         n = restore_from(tmp)
         reload_settings()
         # 恢复后重置进程内运行时状态：限流桶/用量缓存/重计算缓存（数据库可能

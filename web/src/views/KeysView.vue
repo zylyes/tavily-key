@@ -28,6 +28,7 @@ import {
   removeKey,
   activateKey,
   deactivateKey,
+  updateKey,
   healthCheckOne,
   syncUsageOne,
 } from '@/api/client'
@@ -156,7 +157,7 @@ function settleConfirm(v: boolean): void {
 }
 
 // ── 行内操作（busy 按 Key 追踪）───────────────────────────────
-type RowAction = 'health' | 'sync' | 'toggle' | 'remove'
+type RowAction = 'health' | 'sync' | 'toggle' | 'remove' | 'edit'
 const rowBusy = reactive<Record<string, RowAction>>({})
 
 function opDisabled(k: ApiKeyInfo, action: RowAction): boolean {
@@ -429,6 +430,36 @@ async function submitAdd(): Promise<void> {
   }
 }
 
+// ── 编辑 Key（别名 / 分组）────────────────────────────────────
+const editOpen = ref(false)
+const editTarget = ref<ApiKeyInfo | null>(null)
+const editAlias = ref('')
+const editGroup = ref('')
+const editBusy = ref(false)
+
+function openEdit(k: ApiKeyInfo): void {
+  editTarget.value = k
+  editAlias.value = k.alias || ''
+  editGroup.value = k.group_name || ''
+  editOpen.value = true
+}
+
+async function submitEdit(): Promise<void> {
+  const k = editTarget.value
+  if (!k || editBusy.value) return
+  editBusy.value = true
+  try {
+    await updateKey(k.masked, editAlias.value.trim(), editGroup.value.trim())
+    toast.success(`已保存 ${k.masked} 的别名 / 分组`)
+    editOpen.value = false
+    await refresh()
+  } catch (e) {
+    toast.error(`保存失败：${errMsg(e)}`)
+  } finally {
+    editBusy.value = false
+  }
+}
+
 // ── 异常明细 ─────────────────────────────────────────────────
 const showAnomalies = ref(false)
 </script>
@@ -538,6 +569,7 @@ const showAnomalies = ref(false)
                   />
                 </th>
                 <th>Key</th>
+                <th>别名 / 分组</th>
                 <th>状态</th>
                 <th class="col-quota">额度</th>
                 <th class="num">请求</th>
@@ -562,6 +594,13 @@ const showAnomalies = ref(false)
                   />
                 </td>
                 <td><span class="u-mono key-masked" :title="k.masked">{{ k.masked }}</span></td>
+                <td>
+                  <div class="meta-cell">
+                    <span v-if="k.alias" class="key-alias" :title="`别名：${k.alias}`">{{ k.alias }}</span>
+                    <span v-if="k.group_name" class="key-group" :title="`分组：${k.group_name}`">{{ k.group_name }}</span>
+                    <span v-if="!k.alias && !k.group_name" class="u-dim meta-empty">—</span>
+                  </div>
+                </td>
                 <td>
                   <div class="u-flex status-cell">
                     <GBadge v-if="k.is_exhausted" type="warn" dot>耗尽</GBadge>
@@ -590,6 +629,16 @@ const showAnomalies = ref(false)
                 <td><span class="u-dim cell-ts">{{ fmtTs(k.last_used_at) }}</span></td>
                 <td>
                   <div class="ops">
+                    <GButton
+                      text
+                      size="sm"
+                      :disabled="opDisabled(k, 'edit')"
+                      title="编辑别名 / 分组"
+                      :aria-label="`编辑 ${k.masked}`"
+                      @click="openEdit(k)"
+                    >
+                      <GIcon name="edit" :size="13" />
+                    </GButton>
                     <GButton
                       text
                       size="sm"
@@ -687,6 +736,19 @@ const showAnomalies = ref(false)
       </template>
     </GModal>
 
+    <!-- 编辑别名 / 分组 -->
+    <GModal v-model:open="editOpen" title="编辑 Key" width="460px" @close="editTarget = null">
+      <p class="modal-tip u-mono edit-masked">{{ editTarget?.masked }}</p>
+      <label class="field-label" for="edit-alias">别名</label>
+      <GInput id="edit-alias" v-model="editAlias" placeholder="如：生产主账号" clearable />
+      <label class="field-label edit-label-2" for="edit-group">分组</label>
+      <GInput id="edit-group" v-model="editGroup" placeholder="如：prod / dev / 团队名" clearable />
+      <template #footer>
+        <GButton @click="editOpen = false">取消</GButton>
+        <GButton variant="primary" :busy="editBusy" @click="submitEdit">保存</GButton>
+      </template>
+    </GModal>
+
     <!-- 通用确认 -->
     <GModal
       v-model:open="confirmState.open"
@@ -747,7 +809,7 @@ const showAnomalies = ref(false)
 
 .keys-table {
   width: 100%;
-  min-width: 880px;
+  min-width: 980px;
   border-collapse: collapse;
 }
 .keys-table th {
@@ -781,12 +843,28 @@ const showAnomalies = ref(false)
 
 .col-check { width: 34px; }
 .col-quota { min-width: 170px; }
-/* 操作列：固定列宽 = 4 个等宽按钮(26px) + 3 个 gap(2px) + 两侧 padding(12px)，
+/* 操作列：固定列宽 = 5 个等宽按钮(26px) + 4 个 gap(2px) + 两侧 padding(12px)，
    标题与按钮组均居中对齐 */
-.col-ops { width: 134px; }
+.col-ops { width: 162px; }
 .num { white-space: nowrap; }
 
 .key-masked { font-size: 11.5px; letter-spacing: 0.01em; }
+.meta-cell { display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 120px; }
+.key-alias { font-size: 11.5px; font-weight: 550; color: var(--text); max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.key-group {
+  font-size: 10.5px;
+  color: var(--accent-text);
+  background: var(--accent-softer);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--r-pill);
+  padding: 0 8px;
+  line-height: 16px;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meta-empty { font-size: 11px; }
 .status-cell { gap: 5px; flex-wrap: wrap; }
 .quota-unsynced { font-size: 11px; color: var(--warn); }
 .cell-ts { font-size: 11px; white-space: nowrap; }
@@ -860,4 +938,9 @@ const showAnomalies = ref(false)
 }
 
 .confirm-msg { font-size: 12.5px; color: var(--text-2); line-height: 1.6; }
+
+/* ── 编辑弹窗（别名 / 分组）────────────────────────────────── */
+.edit-masked { margin-bottom: 12px; }
+.field-label { display: block; font-size: 11px; color: var(--text-3); margin-bottom: 5px; }
+.edit-label-2 { margin-top: 12px; }
 </style>

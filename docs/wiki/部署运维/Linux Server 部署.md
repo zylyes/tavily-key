@@ -9,6 +9,7 @@
 - [前置条件](#前置条件)
 - [一键部署](#一键部署)
 - [手动部署](#手动部署)
+- [使用 Docker 部署](#使用-docker-部署)
 - [配置说明](#配置说明)
 - [systemd 服务](#systemd-服务)
 - [Nginx 反向代理](#nginx-反向代理)
@@ -19,10 +20,11 @@
 
 ## 概述
 
-Tavily Key Pool 的 Linux Server 版面向 **Linux 云服务器**，通过 **域名** 对外提供服务，适合部署在公网 VPS 上，供多人 / 多 Agent 访问。本文介绍两种部署路径：
+Tavily Key Pool 的 Linux Server 版面向 **Linux 云服务器**，通过 **域名** 对外提供服务，适合部署在公网 VPS 上，供多人 / 多 Agent 访问。本文介绍三种部署路径：
 
 - **一键部署**：使用 [file://deploy/linux-server/install.sh](file://deploy/linux-server/install.sh) 自动完成依赖安装、前端构建、配置生成、systemd 服务注册和 Nginx 反向代理配置。
 - **手动部署**：分步执行上述操作，便于自定义安装路径、端口和后续排障。
+- **Docker 部署**：使用 [file://deploy/Dockerfile](file://deploy/Dockerfile) 与 [file://deploy/docker-compose.yml](file://deploy/docker-compose.yml) 容器化运行（见下文）。
 
 部署完成后，服务以 `tavily-dashboard` 与 `tavily-mcp` 两个 systemd 服务运行，由 Nginx 对外绑定域名。项目整体信息可参见[项目概述](项目概述/项目概述.md)。
 
@@ -156,6 +158,91 @@ sudo cp deploy/linux-server/nginx.conf.example /etc/nginx/conf.d/tavily.conf
 # 编辑: server_name 换成你的域名，proxy_pass 端口与 data/config.json 一致
 sudo nginx -t && sudo systemctl reload nginx
 ```
+
+## 使用 Docker 部署
+
+> **⚠️ 未实测**：以下内容基于 systemd 部署形态推导，本机（Windows 无 Docker）未实际构建运行，命令与行为以实测为准。
+
+容器化部署是 systemd + Nginx 之外的另一种选择，同一份 `data/` 数据目录与 Web 控制台，适合已有 Docker 环境的服务器（如 1Panel / Portainer 等面板管理）。
+
+### 镜像与容器说明
+
+- 镜像为 multi-stage 构建：Node 阶段先构建前端 `web/dist`（v0.8.0 起 Dashboard 必需），再以 `python:3.14-slim` 安装 `requirements.txt` 并复制运行所需文件（`app/`、`web/dist`、`assets/`）。
+- 面板入口为 `python app/dashboard.py --server`（纯服务模式，前台运行 uvicorn），与 systemd 的 `tavily-dashboard` 服务等价——同一 FastAPI 应用、同一份 `data/config.json`。
+- 容器默认以非 root 用户 `tavily`（UID/GID 10001）运行；入口脚本在检测到以 root 启动时自动修正 `/app/data` 属主并降权。
+- MCP / 搜索代理不单独开进程：与 Windows Local 形态一致，由面板 lifespan 按 `config.json` 的 `mcp_auto_start` / `proxy_auto_start` 作为子进程随动；如需独立 MCP 容器，可启动 `mcp` profile（与 systemd 的 `tavily-mcp` 服务等价），两者二选一，勿同时开启（会竞争同一 `mcp_port`）。
+
+### 前置条件
+
+- 服务器已安装 Docker Engine（含 Compose v2，`docker compose version` 可验证）。
+- 已准备域名与 A 记录（对外访问仍需 Nginx 等反向代理，或直接映射端口）。
+
+### 构建与启动
+
+在 `deploy/` 目录下执行：
+
+```bash
+cd deploy
+docker compose build    # 构建镜像（依赖根目录 .dockerignore，前端在镜像内构建）
+docker compose up -d    # 启动面板服务
+docker compose logs -f  # 查看日志
+```
+
+### 端口与访问
+
+| 端口 | 服务 | 说明 |
+| --- | --- | --- |
+| `8000` | 面板 / API | compose 已映射到宿主机 `8000` |
+| `8001` | MCP | 默认不映射；面板内随动子进程或 `mcp` profile 容器使用 |
+| `8002` | 搜索代理 | 默认不映射；需对外暴露时在 compose 中自行添加映射 |
+
+对外提供服务时，面板请求需携带 `X-Auth-Token`（`auth_token` 配置，见 [配置说明](#配置说明)）；搜索代理对外暴露务必设置 `proxy_token`。
+
+### 数据持久化与权限
+
+`data/`（项目根，即 `deploy/` 上级目录）以 bind mount 挂载到容器 `/app/data`，以下内容全部持久化在宿主机：
+
+- `config.json`（配置，含 `auth_token`）
+- `.tavily-secret.key`（Fernet 加密密钥，API Key 加密依赖，**丢失将无法解密存量 Key**）
+- `tavily_keys.db`（Key 池与请求日志）
+- `research_keys.json` / `research_tasks_cache.json`、日志、`backups/`
+
+首次挂载请确保目录属主为容器用户（UID 10001）：
+
+```bash
+sudo chown -R 10001:10001 data
+```
+
+如不愿管理属主，可改用 compose 注释中的命名卷方案（免 chown，但 `config.json` 不易直接编辑）。
+
+修改 `data/config.json` 后重启生效：`docker compose restart`。
+
+### 升级
+
+```bash
+git pull                  # 拉取新版本代码
+docker compose build      # 重新构建镜像
+docker compose up -d      # 滚动重建容器（data/ 卷不受影响，数据不丢失）
+```
+
+### 数据备份与恢复
+
+数据备份沿用面板「设置 → 数据备份与恢复」或 CLI（容器内执行）：
+
+```bash
+docker compose exec dashboard python app/cli.py backup
+```
+
+也可直接备份宿主机 `data/` 目录（含 `.tavily-secret.key`，请加密保管；注意先停止容器或接受 SQLite WAL 一致性风险，推荐用面板/CLI 备份）。恢复同理：面板上传备份 zip，或 `docker compose exec dashboard python app/cli.py restore <备份.zip>`。
+
+### 与 systemd 部署的差异
+
+| 对比项 | systemd 部署 | Docker 部署 |
+| --- | --- | --- |
+| 服务管理 | `tavily-dashboard` + `tavily-mcp` 双服务 | compose 管理；MCP 由 `mcp_auto_start` 随动或 `mcp` profile 独立容器 |
+| 端口 | Nginx 反代 80/443 → 8000 | 直接映射 `8000:8000`（HTTPS 需自行加反代或证书） |
+| 数据目录 | `/opt/tavily/data` | 项目根 `data/`（bind mount） |
+| 运行用户 | root（systemd 默认） | 非 root（tavily，UID 10001） |
 
 ## 配置说明
 

@@ -27,9 +27,19 @@ import mcp_server
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from key_pool import KeyPool, _classify_error
+from key_pool import KeyPool, RateLimitedError, _classify_error
 from logging_setup import get_logger
-from mcp_server import _client_for, _get_client, _norm_chunks, _norm_flag, _record, _run_with_retry, _usage_credits
+from mcp_server import (
+    ResearchKeyUnavailableError,
+    ResearchTaskNotFoundError,
+    _client_for,
+    _norm_chunks,
+    _norm_flag,
+    _record,
+    _retry_after,
+    _run_with_retry,
+    _usage_credits,
+)
 from settings import get_settings
 
 _log = get_logger("tavily_proxy")
@@ -96,6 +106,17 @@ def _error(status: int, msg: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"detail": {"error": msg}})
 
 
+def _exc_status_code(e: Exception) -> int | None:
+    """从异常提取 HTTP 状态码（SDK/requests 异常携带 response.status_code）。"""
+    resp = getattr(e, "response", None)
+    if resp is not None:
+        try:
+            return int(getattr(resp, "status_code", 0)) or None
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def _as_int(v: Any, default: int) -> int:
     try:
         return int(v)
@@ -158,7 +179,10 @@ def _call(endpoint: str, fn: Callable,
     source 固定为 proxy，请求日志可区分 MCP / 代理来源。
     """
     try:
-        # project_id 显式空：代理请求不归属 MCP 项目的 mcp_project_id 配置
+        # project_id 显式空：代理请求不归属 MCP 项目的 mcp_project_id 配置。
+        # P1-3 口径统一：该值同时透传给 _get_client/_client_for——本地记账
+        # project_id="" 对应官方侧不注入 X-Project-ID（此前官方侧仍注入配置
+        # 值，本地统计与官方项目口径不一致）。
         raw = _run_with_retry(endpoint, fn, on_success, source="proxy", project_id="")
         data = json.loads(raw)
     except Exception as e:  # noqa: BLE001
@@ -240,10 +264,20 @@ async def proxy_search(request: Request):
     kwargs = _pick(body, _SEARCH_FIELDS, chunks_range=(1, 3))
     kwargs["include_usage"] = True
 
+    # P1-1：search 响应缓存（与 MCP 同套基础设施，命中不转发官方、不记账、
+    # 不消费本地令牌桶）。只缓存成功响应（_search_cache_store 过滤错误）。
+    cache_key = mcp_server._search_cache_key(kwargs)
+    cache_ttl = mcp_server._search_cache_ttl(kwargs)
+    cached = mcp_server._search_cache.get(cache_key)
+    if cached is not None:
+        return JSONResponse(json.loads(cached))
+
     def _do(client):
         return client.search(**kwargs)
 
-    return await anyio.to_thread.run_sync(_call, "search", _do)
+    resp = await anyio.to_thread.run_sync(_call, "search", _do)
+    mcp_server._search_cache_store(cache_key, cache_ttl, resp.body.decode("utf-8"))
+    return resp
 
 
 @proxy_app.post("/extract")
@@ -306,7 +340,7 @@ async def proxy_research(request: Request):
 
     与官方 POST /research 一致返回异步任务（request_id），不做 SSE 流式透传。
     支持官方 files 附件参数（base64，≤5 文件），透传给 API。
-    提交成功后把 request_id→masked 映射写入 research_keys.json（跨进程共享），
+    提交成功后把 request_id→masked 映射写入 research_store（SQLite，跨进程共享），
     供 GET /research/{id} 用同一 key 查询（任务按 key 隔离，用其他 key 查 404）。
     """
     body = await _read_body(request)
@@ -343,10 +377,11 @@ _RESEARCH_KEYS_REFRESH_TTL = 2.0  # 秒：跨进程共享 research_keys.json 的
 
 
 def _refresh_research_keys() -> None:
-    """从磁盘重新加载 research 任务→key 映射（TTL 节流）。
+    """从 SQLite 重新加载 research 任务→key 映射到内存缓存（TTL 节流）。
 
-    代理与 MCP 是独立进程，提交侧（本进程或其他进程）写入 research_keys.json，
-    状态查询前刷新内存映射；TTL 内复用避免每次请求都读盘。
+    代理与 MCP 是独立进程，提交侧（本进程或其他进程）写入 research_store
+    （同一 tavily_keys.db），状态查询前刷新内存映射；TTL 内复用避免每次请求
+    都查库。
     """
     global _research_keys_refresh_ts
     now = time.time()
@@ -359,8 +394,11 @@ def _refresh_research_keys() -> None:
 async def proxy_research_status(request_id: str):
     """Tavily Research 状态：查询指定任务。
 
-    任务按 key 隔离：优先用提交时的同一 key（research_keys.json 映射，跨进程
-    共享），找不到/已失效才回退轮询取 key。
+    任务按 key 隔离：必须用提交时的同一 key（research_store SQLite 映射，
+    跨进程共享）。pinned key 不可用（停用/耗尽/删除）或无映射时返回 404 明确
+    错误——不再回退池轮询（用其他 key 查询必 404，纯死路）。
+    错误映射对齐 _call：auth→401、rate→429、quota→432、bad_request→400、
+    404→404，其余 500 兜底；429 透传 Retry-After 头。
     """
     _refresh_research_keys()
     _rk_entry = mcp_server._research_keys.get(request_id) or {}
@@ -368,25 +406,61 @@ async def proxy_research_status(request_id: str):
     masked = ""
     t0 = time.time()
     try:
-        client = None
-        if pinned:
-            k = pool.get_key(pinned)
-            if k is not None and k.is_active and not k.is_exhausted:
-                client = _client_for(k.key)
-                masked = pinned
-        if client is None:
-            client, masked = _get_client()
+        if not pinned:
+            raise ResearchTaskNotFoundError(
+                f"未找到 research 任务 {request_id} 的提交记录，无法确定查询用 key。"
+                "如确认任务存在，请用提交时的 API key 直接查询官方 Tavily。"
+            )
+        k = pool.get_key(pinned)
+        if k is None or not k.is_active or k.is_exhausted:
+            raise ResearchKeyUnavailableError(
+                f"research 任务 {request_id} 提交时使用的 API key（{pinned}）"
+                "已不可用（停用/耗尽/删除），无法用原 key 查询；request_id 仍可"
+                "通过官方 Tavily 控制台用原 key 查询。"
+            )
+        # pinned key 在 429 冷却期内：返回限流信号（携带剩余冷却），不直接发请求
+        # （冷却列跨进程共享，其他进程写入的 429 同样生效）
+        remaining = pool.rate_limit_remaining(pinned)
+        if remaining > 0:
+            raise RateLimitedError(remaining)
+        # project_id 显式空（P1-3 口径统一）：代理请求不注入 X-Project-ID，
+        # 与本地记账 project_id="" 一致（pinned key 路径同样适用）
+        client = _client_for(k.key, "")
+        masked = pinned
         resp = client.get_research(request_id)
         if not isinstance(resp, dict):
             resp = {"status": resp}
         _record(masked, "research-status", t0, True, _usage_credits(resp)[0],
                 request_id=request_id, usage_source="unknown", source="proxy", project_id="")
         return JSONResponse(resp)
+    except RateLimitedError as e:
+        # 全池限流/冷却（含 pinned key 冷却中）：映射 HTTP 429 + Retry-After 头，
+        # 复用 _call 的错误映射风格，让 REST 客户端正确退避
+        _log.warning("proxy /research/%s 全池限流 masked=%s: %s", request_id, masked, str(e)[:200])
+        resp = _error(429, str(e)[:300])
+        resp.headers["Retry-After"] = str(round(e.retry_after, 1))
+        return resp
+    except (ResearchKeyUnavailableError, ResearchTaskNotFoundError) as e:
+        # pinned key 不可用 / 无映射：404 明确错误（不再池回退）
+        _log.warning("proxy /research/%s 查询不可用: %s", request_id, str(e)[:200])
+        return _error(404, str(e)[:300])
     except Exception as e:  # noqa: BLE001
-        _log.warning("proxy /research/%s 失败 masked=%s: %s", request_id, masked, str(e)[:200])
+        # 对齐 _call 的错误映射：auth→401、rate→429、quota→432、bad_request→400、
+        # 官方 404→404（任务不存在/用错 key），其余 500 兜底；429 透传 Retry-After
+        _log.warning("proxy /research/%s 失败 masked=%s: %s", request_id, masked, str(e)[:300])
         _record(masked, "research-status", t0, False, 0, str(e), request_id=request_id,
                 usage_source="none", source="proxy", project_id="")
-        return _error(500, str(e)[:300])
+        err = str(e)
+        cat = _classify_error(err, e)
+        status = {"auth": 401, "quota": 432, "rate": 429, "bad_request": 400}.get(cat)
+        if status is None:
+            code = _exc_status_code(e)
+            status = code if code in (401, 404, 429, 432) else 500
+        resp = _error(status, err[:300])
+        if status == 429:
+            ra = _retry_after(e)
+            resp.headers["Retry-After"] = str(ra if ra is not None else 1)
+        return resp
 
 
 def main() -> None:

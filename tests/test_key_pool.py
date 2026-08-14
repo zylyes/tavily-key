@@ -125,6 +125,39 @@ def test_deactivated_keys_excluded(pool):
     assert seen == {MASK2}
 
 
+# ── Key 别名 / 分组（P1-4）──────────────────────────────────────
+def test_update_key_alias_group_roundtrip(pool):
+    pool.add_key(KEY1)
+    k = pool.update_key(MASK1, alias="生产", group_name="prod")
+    assert k is not None
+    assert k.alias == "生产" and k.group_name == "prod"
+    got = pool.get_key(MASK1)
+    assert got.alias == "生产" and got.group_name == "prod"
+
+
+def test_update_key_partial_and_clear(pool):
+    pool.add_key(KEY1)
+    pool.update_key(MASK1, alias="备用")
+    k = pool.update_key(MASK1, group_name="dev")
+    assert k.alias == "备用" and k.group_name == "dev"   # 只改 group 不动 alias
+    k = pool.update_key(MASK1, alias="", group_name="")
+    assert k.alias == "" and k.group_name == ""          # 空串 = 清空
+    k = pool.update_key(MASK1)                            # 无字段 = 原样返回
+    assert k.alias == "" and k.group_name == ""
+
+
+def test_update_key_missing_returns_none(pool):
+    pool.add_key(KEY1)
+    assert pool.update_key(MASK2, alias="x") is None
+
+
+def test_update_key_trim_and_cap(pool):
+    pool.add_key(KEY1)
+    k = pool.update_key(MASK1, alias="  别名  ", group_name="x" * 200)
+    assert k.alias == "别名"
+    assert len(k.group_name) <= 100
+
+
 # ── 日志清理 / 项目统计 ─────────────────────────────────────────
 def test_clear_logs_by_condition(pool):
     pool.add_key(KEY1)
@@ -152,14 +185,190 @@ def test_project_stats_aggregates(pool):
     pool.add_key(KEY1)
     now = key_pool.time.time()
     conn = pool._get_conn()
-    for pid in ("p-a", "p-a", "p-b"):
+    for pid, credits in (("p-a", 2), ("p-a", 5), ("p-b", 1)):
         conn.execute(
             "INSERT INTO request_log (key_masked, endpoint, credits_consumed, success, project_id, created_at) VALUES (?,?,?,?,?,?)",
-            (MASK1, "search", 1, 1, pid, now),
+            (MASK1, "search", credits, 1, pid, now),
         )
+    # 失败请求不消耗积分：不进入 credits 统计（与用量趋势同口径）
+    conn.execute(
+        "INSERT INTO request_log (key_masked, endpoint, credits_consumed, success, project_id, created_at) VALUES (?,?,?,?,?,?)",
+        (MASK1, "search", 0, 0, "p-a", now),
+    )
     conn.commit()
     stats = pool.project_stats(1)
-    assert stats == {"p-a": 2, "p-b": 1}
+    assert stats == {"p-a": {"requests": 3, "credits": 7}, "p-b": {"requests": 1, "credits": 1}}
+
+
+# ── 聚合口径（P1-2）：无限额 key 从分子分母同时排除 ────────────
+def test_get_aggregate_excludes_unlimited_keys(pool):
+    """无限额 key（credits_limit=0 且 plan_limit=0）不计入 usage_pct 分子分母。"""
+    pool.add_keys_batch([KEY1, KEY2])
+    conn = pool._get_conn()
+    # KEY1 有额度：used 400 / limit 1000；KEY2 无限额：used 300 / limit 0 / plan_limit 0
+    conn.execute("UPDATE api_keys SET credits_used=400, credits_limit=1000 WHERE masked=?", (MASK1,))
+    conn.execute("UPDATE api_keys SET credits_used=300, credits_limit=0, plan_limit=0 WHERE masked=?", (MASK2,))
+    conn.commit()
+    agg = pool.get_aggregate()
+    assert agg["total_limit"] == 1000            # 分母只含有限额 key
+    assert agg["total_used"] == 400              # 分子只含有限额 key
+    assert agg["remaining"] == 600
+    assert agg["usage_pct"] == 40.0              # 400/1000，不被无限额 key 的 300 积分虚增
+    assert agg["total_keys"] == 2                # 总数仍含无限额 key
+
+
+def test_get_aggregate_all_unlimited_keys(pool):
+    """全部 key 无限额时 usage_pct 为 0（无有效分母）。"""
+    pool.add_keys_batch([KEY1, KEY2])
+    conn = pool._get_conn()
+    conn.execute("UPDATE api_keys SET credits_used=300, credits_limit=0, plan_limit=0 WHERE masked IN (?,?)", (MASK1, MASK2))
+    conn.commit()
+    agg = pool.get_aggregate()
+    assert agg["total_limit"] == 0
+    assert agg["total_used"] == 0
+    assert agg["usage_pct"] == 0.0
+
+
+# ── 预算告警（P1-2）：per-key 月度预算 warning / critical ─────
+def _set_usage(pool, masked: str, used: int, limit: int):
+    conn = pool._get_conn()
+    conn.execute(
+        "UPDATE api_keys SET credits_used=?, credits_limit=?, plan_limit=0 WHERE masked=?",
+        (used, limit, masked),
+    )
+    conn.commit()
+
+
+def test_detect_anomalies_budget_warning(pool, monkeypatch):
+    """官方 usage_pct >= budget_warning_pct（默认 80）→ budget_warning。"""
+    pool.add_key(KEY1)
+    _set_usage(pool, MASK1, 850, 1000)  # 85% → warning（未到 critical）
+    monkeypatch.setattr(key_pool, "get_settings", lambda: {"anomaly_thresholds": {}})
+    anomalies = pool.detect_anomalies()
+    assert anomalies and "budget_warning" in anomalies[0]["flags"]
+    assert "budget_critical" not in anomalies[0]["flags"]
+
+
+def test_detect_anomalies_budget_critical(pool, monkeypatch):
+    """官方 usage_pct >= budget_critical_pct（默认 95）→ budget_critical。"""
+    pool.add_key(KEY1)
+    _set_usage(pool, MASK1, 960, 1000)  # 96% → critical
+    monkeypatch.setattr(key_pool, "get_settings", lambda: {"anomaly_thresholds": {}})
+    anomalies = pool.detect_anomalies()
+    assert anomalies and "budget_critical" in anomalies[0]["flags"]
+    assert "budget_warning" not in anomalies[0]["flags"]  # critical 优先，不叠加 warning
+
+
+def test_detect_anomalies_budget_not_triggered(pool, monkeypatch):
+    """usage_pct 低于 warning 阈值（默认 80）→ 不触发预算告警。"""
+    pool.add_key(KEY1)
+    _set_usage(pool, MASK1, 700, 1000)  # 70%
+    monkeypatch.setattr(key_pool, "get_settings", lambda: {"anomaly_thresholds": {}})
+    anomalies = pool.detect_anomalies()
+    assert not any(("budget_warning" in a["flags"] or "budget_critical" in a["flags"]) for a in anomalies)
+
+
+def test_detect_anomalies_budget_custom_thresholds(pool, monkeypatch):
+    """阈值走 config.anomaly_thresholds.budget_warning_pct / budget_critical_pct。"""
+    pool.add_key(KEY1)
+    _set_usage(pool, MASK1, 500, 1000)  # 50%：默认不触发，自定义 50/60 后触发 warning
+    monkeypatch.setattr(key_pool, "get_settings", lambda: {
+        "anomaly_thresholds": {"budget_warning_pct": 50, "budget_critical_pct": 60},
+    })
+    anomalies = pool.detect_anomalies()
+    assert anomalies and "budget_warning" in anomalies[0]["flags"]
+
+
+# ── 项目预算模型（P1-3）：check_project_budget / project_budgets_status ─
+def _insert_project_log(pool, project_id: str, credits: int, success: int = 1, created_at: float | None = None):
+    conn = pool._get_conn()
+    conn.execute(
+        "INSERT INTO request_log (key_masked, endpoint, credits_consumed, success, project_id, created_at) VALUES (?,?,?,?,?,?)",
+        (MASK1, "search", credits, success, project_id, created_at if created_at is not None else key_pool.time.time()),
+    )
+    conn.commit()
+
+
+def test_check_project_budget_unlimited_when_no_config(pool, monkeypatch):
+    """未配置项目预算（含配置为空）→ 一律放行（None）。"""
+    pool.add_key(KEY1)
+    _insert_project_log(pool, "p-a", 50)
+    monkeypatch.setattr(key_pool, "get_settings_fresh", lambda: {})
+    assert pool.check_project_budget("p-a") is None
+    monkeypatch.setattr(key_pool, "get_settings_fresh", lambda: {"project_budgets": {}})
+    assert pool.check_project_budget("p-a") is None
+    monkeypatch.setattr(key_pool, "get_settings_fresh", lambda: {"project_budgets": {"p-b": {"rpm": 1}}})
+    assert pool.check_project_budget("p-a") is None  # 其他项目配置不影响
+
+
+def test_check_project_budget_daily_credits_over(pool, monkeypatch):
+    """当日成功请求积分 >= daily_credits 预算 → 返回拒绝原因。"""
+    pool.add_key(KEY1)
+    _insert_project_log(pool, "p-a", 90)  # 当日已消耗 90 积分
+    monkeypatch.setattr(key_pool, "get_settings_fresh", lambda: {
+        "project_budgets": {"p-a": {"daily_credits": 90}},
+    })
+    reason = pool.check_project_budget("p-a")
+    assert reason is not None and "当日积分预算" in reason
+
+
+def test_check_project_budget_daily_credits_under(pool, monkeypatch):
+    """当日积分未达预算 → 放行。"""
+    pool.add_key(KEY1)
+    _insert_project_log(pool, "p-a", 89)
+    monkeypatch.setattr(key_pool, "get_settings_fresh", lambda: {
+        "project_budgets": {"p-a": {"daily_credits": 90}},
+    })
+    assert pool.check_project_budget("p-a") is None
+
+
+def test_check_project_budget_rpm_over(pool, monkeypatch):
+    """近 60s 请求数 >= rpm 预算 → 返回拒绝原因。"""
+    pool.add_key(KEY1)
+    for _ in range(5):
+        _insert_project_log(pool, "p-a", 1)
+    monkeypatch.setattr(key_pool, "get_settings_fresh", lambda: {
+        "project_budgets": {"p-a": {"rpm": 5}},
+    })
+    reason = pool.check_project_budget("p-a")
+    assert reason is not None and "请求速率超限" in reason
+
+
+def test_check_project_budget_failed_requests_count_rpm(pool, monkeypatch):
+    """RPM 按请求数计（含失败）；失败请求不消耗积分。"""
+    pool.add_key(KEY1)
+    _insert_project_log(pool, "p-a", 0, success=0)
+    monkeypatch.setattr(key_pool, "get_settings_fresh", lambda: {
+        "project_budgets": {"p-a": {"rpm": 1, "daily_credits": 100}},
+    })
+    assert pool.check_project_budget("p-a") is not None  # 1 次请求 ≥ 1 RPM → 拒绝
+
+
+def test_check_project_budget_zero_budget_means_unlimited(pool, monkeypatch):
+    """rpm/daily_credits 均 <= 0 → 视为未配置限制，放行。"""
+    pool.add_key(KEY1)
+    _insert_project_log(pool, "p-a", 100)
+    monkeypatch.setattr(key_pool, "get_settings_fresh", lambda: {
+        "project_budgets": {"p-a": {"rpm": 0, "daily_credits": 0}},
+    })
+    assert pool.check_project_budget("p-a") is None
+
+
+def test_project_budgets_status(pool, monkeypatch):
+    """状态列表：配置 + 当前用量 + over_limit；未配置项目不出现。"""
+    pool.add_key(KEY1)
+    _insert_project_log(pool, "p-a", 50)
+    monkeypatch.setattr(key_pool, "get_settings_fresh", lambda: {
+        "project_budgets": {
+            "p-a": {"rpm": 10, "daily_credits": 100},
+            "p-b": {"rpm": 20, "daily_credits": 200},
+        },
+    })
+    status = {s["project_id"]: s for s in pool.project_budgets_status()}
+    assert set(status) == {"p-a", "p-b"}
+    assert status["p-a"]["over_limit"] is False
+    assert status["p-a"]["usage_daily_credits"] == 50
+    assert status["p-a"]["rpm"] == 10 and status["p-a"]["daily_credits"] == 100
 
 
 # ── 健康检查防误伤 ─────────────────────────────────────────────
@@ -939,3 +1148,348 @@ def test_local_invalidate_does_not_clear_twice(pool, monkeypatch, tmp_path):
     pool.deactivate_key(MASK1, "t")     # 又一次写操作广播
     pool.detect_anomalies()
     assert calls["n"] == 2
+
+
+# ── P0-1：429 冷却（SQLite 冷却列，跨进程共享）─────────────────
+def test_record_rate_writes_cooldown_with_retry_after(pool):
+    """429 带 Retry-After：rate_limited_until = now + retry_after，rate_hit_count+1。"""
+    pool.add_key(KEY1)
+    before = key_pool.time.time()
+    pool.record_request(MASK1, "search", 10, False, 0, "429 Too Many Requests", retry_after=5)
+    conn = pool._get_conn()
+    row = conn.execute(
+        "SELECT rate_limited_until, rate_hit_count FROM api_keys WHERE masked=?", (MASK1,)
+    ).fetchone()
+    assert row["rate_hit_count"] == 1
+    assert before + 4.5 <= row["rate_limited_until"] <= before + 5.5
+
+
+def test_record_rate_default_cooldown_without_header(pool):
+    """429 无 Retry-After 头：保守默认冷却 DEFAULT_RATE_COOLDOWN。"""
+    pool.add_key(KEY1)
+    before = key_pool.time.time()
+    pool.record_request(MASK1, "search", 10, False, 0, "429 Too Many Requests")
+    conn = pool._get_conn()
+    row = conn.execute("SELECT rate_limited_until FROM api_keys WHERE masked=?", (MASK1,)).fetchone()
+    assert row["rate_limited_until"] >= before + key_pool.DEFAULT_RATE_COOLDOWN - 0.5
+
+
+def test_non_rate_error_does_not_write_cooldown(pool):
+    """仅 429（rate 分类）写冷却；其他错误（超时/额度）不写。"""
+    pool.add_key(KEY1)
+    pool.record_request(MASK1, "search", 10, False, 0, "request timed out")
+    pool.record_request(MASK1, "search", 10, False, 0, "432 plan limit exceeded", retry_after=3)
+    conn = pool._get_conn()
+    row = conn.execute(
+        "SELECT rate_limited_until, rate_hit_count FROM api_keys WHERE masked=?", (MASK1,)
+    ).fetchone()
+    assert row["rate_limited_until"] == 0
+    assert row["rate_hit_count"] == 0
+
+
+def test_next_key_skips_cooldown_and_recovers(pool):
+    """冷却中的 key 被轮询跳过；到期（rate_limited_until 已过）自动恢复参与轮询。"""
+    pool.add_keys_batch([KEY1, KEY2])
+    conn = pool._get_conn()
+    conn.execute(
+        "UPDATE api_keys SET rate_limited_until=? WHERE masked=?",
+        (key_pool.time.time() + 60, MASK1),
+    )
+    conn.commit()
+    seen = {pool.next_key()[1] for _ in range(3)}
+    assert seen == {MASK2}
+    # 到期自动恢复（时间戳比较，无后台任务）
+    conn.execute(
+        "UPDATE api_keys SET rate_limited_until=? WHERE masked=?",
+        (key_pool.time.time() - 1, MASK1),
+    )
+    conn.commit()
+    seen2 = {pool.next_key()[1] for _ in range(3)}
+    assert seen2 == {MASK1, MASK2}
+
+
+def test_next_key_least_used_skips_cooldown(pool):
+    """least-used 同样跳过冷却中的 key。"""
+    pool.add_keys_batch([KEY1, KEY2])
+    conn = pool._get_conn()
+    conn.execute(
+        "UPDATE api_keys SET rate_limited_until=? WHERE masked=?",
+        (key_pool.time.time() + 60, MASK1),
+    )
+    conn.commit()
+    seen = {pool.next_key_least_used()[1] for _ in range(3)}
+    assert seen == {MASK2}
+
+
+def test_next_available_key_skips_cooldown(monkeypatch, pool):
+    """next_available_key 跳过冷却中的 key（冷却与令牌桶相互独立）。"""
+    pool.add_keys_batch([KEY1, KEY2])
+    monkeypatch.setattr(key_pool, "get_settings",
+                        lambda: {"endpoint_rpm": {"search": 90}, "rate_limit_rpm": 90})
+    monkeypatch.setattr(key_pool, "get_settings_fresh",
+                        lambda: {"endpoint_rpm": {"search": 90}, "rate_limit_rpm": 90})
+    conn = pool._get_conn()
+    conn.execute(
+        "UPDATE api_keys SET rate_limited_until=? WHERE masked=?",
+        (key_pool.time.time() + 60, MASK1),
+    )
+    conn.commit()
+    _, masked = pool.next_available_key("search")
+    assert masked == MASK2
+
+
+def test_cooldown_visible_across_pool_instances(tmp_path):
+    """两个 KeyPool 实例共享同一 DB：一个实例写的冷却另一个实例可见（模拟多进程）。"""
+    KeyPool._instance = None
+    p1 = KeyPool(str(tmp_path / "shared.db"))
+    KeyPool._instance = None
+    p2 = KeyPool(str(tmp_path / "shared.db"))
+    try:
+        p1.add_key(KEY1)
+        p1.record_request(MASK1, "search", 10, False, 0, "429 Too Many Requests", retry_after=30)
+        # p2（独立连接，模拟另一进程）能看到冷却列，且选 key 路径跳过冷却 key
+        conn2 = p2._get_conn()
+        row = conn2.execute(
+            "SELECT rate_limited_until FROM api_keys WHERE masked=?", (MASK1,)
+        ).fetchone()
+        assert row["rate_limited_until"] > key_pool.time.time()
+        assert p2.next_key() is None
+    finally:
+        p1.close_all_connections()
+        p2.close_all_connections()
+        KeyPool._instance = None
+
+
+# ── P0-2：全池受限退避而非强发 ────────────────────────────────
+def test_next_available_key_raises_when_wait_exceeds_max(monkeypatch, pool):
+    """等待超过 rate_limit_max_wait 仍无令牌：抛 RateLimitedError，不消费令牌强发。"""
+    from key_pool import RateLimitedError
+
+    pool.add_keys_batch([KEY1])
+    monkeypatch.setattr(key_pool, "get_settings",
+                        lambda: {"endpoint_rpm": {"search": 1}, "rate_limit_rpm": 1})
+    monkeypatch.setattr(key_pool, "get_settings_fresh",
+                        lambda: {"endpoint_rpm": {"search": 1}, "rate_limit_rpm": 1,
+                                 "rate_limit_max_wait": 1.0})
+    sleeps = []
+    monkeypatch.setattr(key_pool.time, "sleep", lambda s: sleeps.append(s))
+    pool._consume_bucket(MASK1, "search")  # 打满桶（容量 1，需 60s 补满）
+    with pytest.raises(RateLimitedError) as ei:
+        pool.next_available_key("search")
+    assert ei.value.retry_after > 0
+    # 等待到 max_wait 上限即被截断（不再强发）
+    assert len(sleeps) == 1 and sleeps[0] == pytest.approx(1.0, abs=0.01)
+    # 未消费令牌：桶仍为空（wait_time 依然 > 0，未被强发清空）
+    assert pool._bucket(MASK1, "search").wait_time() > 0
+
+
+def test_next_available_key_waits_within_max_then_returns(monkeypatch, pool):
+    """等待未超 max_wait：sleep 至可用后返回 key（保持原等待语义）。"""
+    pool.add_keys_batch([KEY1])
+    monkeypatch.setattr(key_pool, "get_settings",
+                        lambda: {"endpoint_rpm": {"search": 1}, "rate_limit_rpm": 1})
+    monkeypatch.setattr(key_pool, "get_settings_fresh",
+                        lambda: {"endpoint_rpm": {"search": 1}, "rate_limit_rpm": 1,
+                                 "rate_limit_max_wait": 120.0})
+    sleeps = []
+    monkeypatch.setattr(key_pool.time, "sleep", lambda s: sleeps.append(s))
+    pool._consume_bucket(MASK1, "search")  # 打满桶（容量 1）
+    _, masked = pool.next_available_key("search")
+    assert masked == MASK1
+    assert len(sleeps) == 1 and sleeps[0] == pytest.approx(60.0, abs=0.5)  # 等待 60s（1 RPM 桶补 1 个令牌）
+
+
+def test_next_available_key_all_cooldown_raises(monkeypatch, pool):
+    """全部 key 处于 429 冷却：抛 RateLimitedError（带最早到期剩余时间），非池空。"""
+    from key_pool import RateLimitedError
+
+    pool.add_keys_batch([KEY1, KEY2])
+    monkeypatch.setattr(key_pool, "get_settings",
+                        lambda: {"endpoint_rpm": {"search": 90}, "rate_limit_rpm": 90})
+    monkeypatch.setattr(key_pool, "get_settings_fresh",
+                        lambda: {"endpoint_rpm": {"search": 90}, "rate_limit_rpm": 90})
+    conn = pool._get_conn()
+    conn.execute(
+        "UPDATE api_keys SET rate_limited_until=? WHERE masked=?",
+        (key_pool.time.time() + 40, MASK1),
+    )
+    conn.execute(
+        "UPDATE api_keys SET rate_limited_until=? WHERE masked=?",
+        (key_pool.time.time() + 10, MASK2),
+    )
+    conn.commit()
+    with pytest.raises(RateLimitedError) as ei:
+        pool.next_available_key("search")
+    assert 5 <= ei.value.retry_after <= 15  # 最早到期（MASK2，+10s）的剩余时间
+
+
+def test_next_available_key_empty_pool_returns_none(pool):
+    """池空（无 active key）仍返回 None（池空语义不变，非限流信号）。"""
+    assert pool.next_available_key() is None
+
+
+# ── P0-1 附带修：rate_limit_max_wait 热刷新 ──────────────────
+def test_max_wait_hot_reload(monkeypatch, pool):
+    """rate_limit_max_wait 经 get_settings_fresh 热刷新：调小后立即按新上限退避。"""
+    from key_pool import RateLimitedError
+
+    pool.add_keys_batch([KEY1])
+    monkeypatch.setattr(key_pool, "get_settings",
+                        lambda: {"endpoint_rpm": {"search": 1}, "rate_limit_rpm": 1})
+    cfg = {"endpoint_rpm": {"search": 1}, "rate_limit_rpm": 1, "rate_limit_max_wait": 120.0}
+    monkeypatch.setattr(key_pool, "get_settings_fresh", lambda: cfg)
+    sleeps = []
+    monkeypatch.setattr(key_pool.time, "sleep", lambda s: sleeps.append(s))
+    pool._consume_bucket(MASK1, "search")
+    _, masked = pool.next_available_key("search")
+    assert masked == MASK1
+    assert len(sleeps) == 1 and sleeps[0] == pytest.approx(60.0, abs=0.5)
+    # 热刷新：max_wait 调小（< 60s）→ 不再等待到令牌补满，直接限流信号
+    cfg["rate_limit_max_wait"] = 1.0
+    sleeps.clear()
+    with pytest.raises(RateLimitedError):
+        pool.next_available_key("search")
+    assert len(sleeps) == 1 and sleeps[0] == pytest.approx(1.0, abs=0.01)  # 只等了新上限 1s 就被截断
+
+
+# ── P0-1 附带修：重建桶按比例保留令牌 ─────────────────────────
+def test_bucket_rebuild_keeps_tokens_proportional(monkeypatch, pool):
+    """rpm 变化重建桶：剩余令牌按新旧 rpm 比例迁移（调低 rpm 不瞬间放行一整桶）。"""
+    pool.add_key(KEY1)
+    monkeypatch.setattr(key_pool, "get_settings_fresh",
+                        lambda: {"endpoint_rpm": {"search": 90}, "rate_limit_rpm": 90})
+    b = pool._bucket(MASK1, "search")
+    assert b.rate_per_min == 90
+    for _ in range(60):
+        pool._consume_bucket(MASK1, "search")  # 消耗 60 → 剩 30
+    # 调低 rpm：90 → 30，剩余令牌按比例 30 × 30/90 = 10
+    monkeypatch.setattr(key_pool, "get_settings_fresh",
+                        lambda: {"endpoint_rpm": {"search": 30}, "rate_limit_rpm": 90})
+    b2 = pool._bucket(MASK1, "search")
+    assert b2.rate_per_min == 30
+    assert b2.tokens_remaining() == pytest.approx(10.0, abs=1.0)
+    # 调高 rpm：30 → 90，剩余令牌按比例 10 × 90/30 = 30（上限新容量 90）
+    monkeypatch.setattr(key_pool, "get_settings_fresh",
+                        lambda: {"endpoint_rpm": {"search": 90}, "rate_limit_rpm": 90})
+    b3 = pool._bucket(MASK1, "search")
+    assert b3.rate_per_min == 90
+    assert b3.tokens_remaining() == pytest.approx(30.0, abs=1.0)
+
+
+# ── P0 复查：冷却单调延长（oracle 审查项 1）────────────────────
+def test_record_rate_cooldown_monotonic(pool):
+    """冷却单调延长：已有更长冷却不被短 Retry-After 覆盖（多进程并发写冷却防护）。"""
+    pool.add_key(KEY1)
+    before = key_pool.time.time()
+    # 进程 A：官方 Retry-After 60s
+    pool.record_request(MASK1, "search", 10, False, 0, "429 Too Many Requests", retry_after=60)
+    # 进程 B（模拟）：随后写入更短冷却（如无头默认 10s）——不得缩短
+    pool.record_request(MASK1, "search", 10, False, 0, "429 Too Many Requests", retry_after=5)
+    conn = pool._get_conn()
+    row = conn.execute(
+        "SELECT rate_limited_until, rate_hit_count FROM api_keys WHERE masked=?", (MASK1,)
+    ).fetchone()
+    assert before + 59.5 <= row["rate_limited_until"] <= before + 60.5  # 保持 60s 未被覆盖
+    assert row["rate_hit_count"] == 2  # 计数仍累计
+    # 更长冷却仍可延长
+    pool.record_request(MASK1, "search", 10, False, 0, "429 Too Many Requests", retry_after=120)
+    row = conn.execute("SELECT rate_limited_until FROM api_keys WHERE masked=?", (MASK1,)).fetchone()
+    assert row["rate_limited_until"] >= before + 119.5
+
+
+# ── P0 复查：等待后复查冷却（oracle 审查项 2）──────────────────
+def test_next_available_key_rechecks_cooldown_after_wait(monkeypatch, tmp_path):
+    """等待期间另一进程给 best key 写入冷却：醒来后复查不放行，抛限流信号。"""
+    from key_pool import RateLimitedError
+
+    KeyPool._instance = None
+    p1 = KeyPool(str(tmp_path / "shared-wait.db"))
+    try:
+        p1.add_key(KEY1)
+        monkeypatch.setattr(key_pool, "get_settings",
+                            lambda: {"endpoint_rpm": {"search": 1}, "rate_limit_rpm": 1})
+        monkeypatch.setattr(key_pool, "get_settings_fresh",
+                            lambda: {"endpoint_rpm": {"search": 1}, "rate_limit_rpm": 1,
+                                     "rate_limit_max_wait": 120.0})
+        sleeps = []
+        injected = {"done": False}
+
+        def fake_sleep(s):
+            sleeps.append(s)
+            if not injected["done"]:
+                injected["done"] = True
+                # 模拟另一进程在等待期间给该 key 写入 429 冷却（共享 DB）
+                conn = p1._get_conn()
+                conn.execute("UPDATE api_keys SET rate_limited_until=? WHERE masked=?",
+                             (key_pool.time.time() + 999, MASK1))
+                conn.commit()
+
+        monkeypatch.setattr(key_pool.time, "sleep", fake_sleep)
+        p1._consume_bucket(MASK1, "search")  # 打满桶（容量 1，需 60s 补满）
+        with pytest.raises(RateLimitedError) as ei:
+            p1.next_available_key("search")
+        assert ei.value.retry_after > 0
+        assert len(sleeps) == 1  # 只等了一轮：复查到冷却后重新选 key，不再放行
+    finally:
+        p1.close_all_connections()
+        KeyPool._instance = None
+
+
+# ── P0 复查：SDK 429 异常类型优先分类（oracle 审查项 7）────────
+def test_classify_error_sdk_usage_limit_exceeded_is_rate():
+    """SDK 429（UsageLimitExceededError）类型优先：detail 无 429 关键词也归 rate。"""
+    from tavily.errors import UsageLimitExceededError
+
+    exc = UsageLimitExceededError("usage limit exceeded")
+    assert key_pool._classify_error("usage limit exceeded", exc) == "rate"
+    # 字符串层（无异常对象）维持原行为：quota 关键词仍归 quota（与 432 文案区分）
+    assert key_pool._classify_error("usage limit exceeded") == "quota"
+    # 非 SDK 429 异常不受影响
+    assert key_pool._classify_error("request timed out", TimeoutError("t")) == "other"
+
+
+def test_record_request_normalized_sdk_message_classifies_rate(pool):
+    """mcp_server 归一后的错误消息（含 HTTP 429 标记）在 record_request 字符串层归 rate。"""
+    pool.add_key(KEY1)
+    pool.record_request(MASK1, "search", 10, False, 0, "usage limit exceeded (HTTP 429)")
+    k = pool.get_key(MASK1)
+    assert k.is_exhausted is False  # 未被误标 quota → exhausted
+    assert k.is_active is True
+    conn = pool._get_conn()
+    row = conn.execute("SELECT rate_hit_count FROM api_keys WHERE masked=?", (MASK1,)).fetchone()
+    assert row["rate_hit_count"] == 1  # 归 rate → 写冷却
+
+
+# ── 边界 8：并发语义（冷却传播，非严格全局 RPM）───────────────
+def test_cooldown_propagation_concurrent(tmp_path):
+    """并发语义：429 冷却跨实例传播（模拟多进程并发选 key），后续请求跨进程避让。
+
+    冷却列保证 429 后跨进程避让，不保证选 key 瞬间的严格全局 RPM
+    （令牌桶纯内存、选 key 与消费非跨进程原子，方案已拍板否决令牌桶落库）。
+    """
+    KeyPool._instance = None
+    p1 = KeyPool(str(tmp_path / "conc.db"))
+    KeyPool._instance = None
+    p2 = KeyPool(str(tmp_path / "conc.db"))
+    try:
+        p1.add_keys_batch([KEY1, KEY2])
+        # p1 与 p2 交替选 key（模拟多进程并发）：两 key 都可达
+        picked = set()
+        for _ in range(4):
+            picked.add(p1.next_key()[1])
+            picked.add(p2.next_key()[1])
+        assert picked == {MASK1, MASK2}
+        # p2（模拟 MCP 进程侧）收到 429 写冷却，p1（模拟代理进程侧）后续避让
+        p2.record_request(MASK1, "search", 10, False, 0, "429 Too Many Requests", retry_after=60)
+        seen = set()
+        for _ in range(4):
+            r = p1.next_key()
+            if r is None:
+                break
+            seen.add(r[1])
+        assert seen == {MASK2}
+        assert MASK1 not in seen
+    finally:
+        p1.close_all_connections()
+        p2.close_all_connections()
+        KeyPool._instance = None

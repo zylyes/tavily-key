@@ -9,7 +9,7 @@ import Skeleton from '@/components/Skeleton.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import { usePolling } from '@/composables/usePolling'
 import { useToast } from '@/composables/useToast'
-import { getProjects, getStats, getUsageTrend, saveBlob } from '@/api/client'
+import { getProjectBudgets, getProjects, getStats, getUsageTrend, saveBlob } from '@/api/client'
 import { fmtNum } from '@/utils/format'
 import StatCard from './parts/stats/StatCard.vue'
 import SegmentedControl from './parts/stats/SegmentedControl.vue'
@@ -35,19 +35,26 @@ const sourceOptions = [
   { label: '搜索代理', value: 'proxy' },
   { label: 'CLI', value: 'cli' },
 ]
-/* 项目下拉：来自请求日志中出现过的 mcp_project_id（/api/projects） */
-const projectOptions = ref<Array<{ label: string; value: string }>>([{ label: '全部项目', value: '' }])
+/* 项目下拉：来自请求日志中出现过的 mcp_project_id（/api/projects）；
+   配置了项目预算（/api/projects/budgets）且当前超限的项目加「预算超限」标记 */
+const projectOptions = computed<Array<{ label: string; value: string }>>(() => {
+  const list = projectsResp.value?.projects ?? []
+  const over = new Set(
+    (budgetsResp.value?.budgets ?? []).filter((b) => b.over_limit).map((b) => b.project_id),
+  )
+  return [
+    { label: '全部项目', value: '' },
+    ...list.map((p) => ({ label: over.has(p) ? `${p}（预算超限）` : p, value: p })),
+  ]
+})
 const {
   data: projectsResp,
   refresh: refreshProjects,
 } = usePolling(getProjects, { interval: 30000 })
-watch(projectsResp, (v) => {
-  const list = v?.projects ?? []
-  projectOptions.value = [
-    { label: '全部项目', value: '' },
-    ...list.map((p) => ({ label: p, value: p })),
-  ]
-})
+const {
+  data: budgetsResp,
+  refresh: refreshBudgets,
+} = usePolling(getProjectBudgets, { interval: 30000 })
 
 /* ═══ 数据：stats（指标卡）+ trend（全部图表），12s 静默轮询 ═══ */
 const {
@@ -100,6 +107,7 @@ async function refreshAll(): Promise<void> {
     refreshStats({ force: true, minBusyMs: 300 }),
     refreshTrend({ force: true, minBusyMs: 300 }),
     refreshProjects({ force: true, minBusyMs: 300 }),
+    refreshBudgets({ force: true, minBusyMs: 300 }),
   ])
 }
 
@@ -138,7 +146,7 @@ const loadError = computed(() => {
 
 <template>
   <div class="view">
-    <PageHeader title="用量统计" desc="Key 池容量、请求趋势与积分消耗全景">
+    <PageHeader title="用量统计" desc="Key 池容量（各账号之和）、请求趋势与积分消耗全景">
       <template #actions>
         <GSelect v-model="project" :options="projectOptions" size="sm" />
         <GSelect v-model="source" :options="sourceOptions" size="sm" />

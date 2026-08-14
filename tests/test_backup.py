@@ -28,7 +28,7 @@ def test_backup_zip_contains_backup_set_only(data_dir, tmp_path):
     assert "config.json" in names
     assert "tavily_keys.db" in names
     assert "tavily_keys.db-wal" in names
-    assert ".tavily-secret.key" in names
+    assert ".tavily-secret.key" not in names  # 加密密钥默认不打包
     assert "unrelated.log" not in names  # 日志不备份
 
 
@@ -102,12 +102,11 @@ def test_backup_restore_roundtrip_without_secret(data_dir, tmp_path):
     assert (data_dir / "tavily_keys.db").read_bytes() == b"db-bytes"
 
 
-def test_backup_with_secret_includes_secret(data_dir, tmp_path):
-    """Fernet 环境已有 .tavily-secret.key 时仍打包进备份。"""
+def test_backup_with_secret_excludes_secret(data_dir, tmp_path):
+    """Fernet 环境已有 .tavily-secret.key 时也不打包进备份（防密钥随备份泄露）。"""
     dest = backup.backup_to(tmp_path / "bk.zip")
     with zipfile.ZipFile(dest) as zf:
-        assert ".tavily-secret.key" in zf.namelist()
-        assert zf.read(".tavily-secret.key") == b"secret"
+        assert ".tavily-secret.key" not in zf.namelist()
 
 
 def test_backup_removes_invalid_zip_on_post_validation(tmp_path, monkeypatch):

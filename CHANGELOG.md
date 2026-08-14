@@ -5,6 +5,41 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.15.0] - 2026-08-14
+
+### Added
+
+- **跨进程 429 冷却**：api_keys 新增 `rate_limited_until` / `rate_hit_count` 冷却列，收到官方 429 后按 Retry-After（无头默认 10s）写入冷却截止并单调延长；所有选 key 路径跳过冷却中的 key，到期自动恢复——修复同一 key 被多进程并发使用时实际 RPM 超官方限额最多 3 倍的问题（日志曾记录 73 次 429 成簇爆发）。
+- **全池限流退避**：所有 key 均处于冷却/限流且预计等待超过 `rate_limit_max_wait` 时，不再截断等待后强发，改为返回 429 + Retry-After 让客户端退避；`rate_limit_max_wait` 改为热刷新读取。
+- **MCP 工具注解**：7 个 MCP 工具全部补充 Tool Annotations（`readOnlyHint` 与中文 title），客户端可展示安全提示与友好名称。
+- **search 响应缓存**：按归一化参数哈希做 TTL 缓存（常规 60s；news/finance 与日期区间 10s），缓存命中不调官方 API、不记账（账单更准确）；错误响应不缓存。
+- **per-key 月度预算告警**：官方 usage_pct ≥ 80% 记 warning、≥ 95% 记 critical（阈值可在 `anomaly_thresholds` 配置）；聚合统计排除无限额 key 避免百分比失真。
+- **Key 别名与分组**：api_keys 新增 `alias` / `group_name` 字段，新增 `POST /api/keys/update` 端点，Web 面板 Key 列表支持别名/分组显示与编辑。
+- **per-project 本地配额**：新增 `project_budgets` 配置（project_id → rpm/daily_credits），MCP 与 research 请求入口超限直接拒绝（本地检查、不产生官方消耗），新增 `GET/POST /api/projects/budgets` 端点；代理请求不再向官方注入 X-Project-ID，本地与官方项目口径一致。
+- **research 存储 SQLite 化**：request_id→key 映射与任务看板缓存迁入 SQLite（去掉 1000 条上限、统一 MCP/代理看板），旧 JSON 自动迁移并备份。
+- **research 健壮性**：`GET /research/{id}` 错误映射补齐（401/404/429/432 + Retry-After 透传）；流中断后按原 key 继续轮询回收结果（不重新提交、无双倍消耗）；原 key 失效时返回明确错误而非必然 404 的池回退。
+- **Docker 支持**：新增 `deploy/Dockerfile`（两阶段构建、非 root 运行）+ docker-compose.yml + 入口脚本与部署文档（未实测标注）。
+- **CI 补齐**：后端 Python 3.12/3.14 双版本矩阵 + Windows job；前端 job 接入 vitest。
+
+### Changed
+
+- **MCP 默认传输切换**：由 sse 切换为 streamable-http（sse 官方已 Deprecated，仍兼容），文档同步。
+- **文案语义统一**：聚合/池容量相关文案限定「各账号之和」语义（前端与 4 处 wiki 文档）。
+- **依赖约束**：mcp 收紧为 >=1.28,<2（维持 1.x，2.0 迁移单独立项）。
+- **research 旧数据保留**：旧 JSON 文件保留为 .migrated-* 备份；备份恢复流程同步关闭 research 存储连接。
+
+### Security
+
+- **备份不再打包加密密钥**：默认不再打包 .tavily-secret.key（Fernet 加密密钥）——此前拿到备份即等于拿到全部明文 API Key；需迁移密钥的用户可自行导出。
+
+### Fixed
+
+- **429 重试补全**：无 Retry-After 头时也走换 key 重试（此前直接失败）。
+- **令牌桶按比例重建**：配置热刷新调低 rpm 时按新旧比例保留剩余令牌（此前满桶瞬间放行）。
+- **SDK 429 分类加固**：按异常类型优先归类为 rate，避免官方文案变化时被误判为 quota 而停用 key。
+- **CLI 统计展示适配**：按项目统计显示适配新结构（请求数/积分）。
+- **测试同步**：test_updater 远端版本 mock 与发布版本同步。
+
 ## [0.14.3] - 2026-08-13
 
 ### Fixed
@@ -645,6 +680,9 @@
 - `_classify_error` 扩展为 auth / quota / rate / other 四类
 - 数据库 schema 新增 `is_exhausted`、`plan`、`plan_usage`、`plan_limit`、`usage_synced_at`、`request_id` 列（自动迁移兼容旧库）
 
+[0.15.0]: https://github.com/zylyes/tavily-key/releases/tag/v0.15.0
+[0.14.3]: https://github.com/zylyes/tavily-key/releases/tag/v0.14.3
+[0.14.2]: https://github.com/zylyes/tavily-key/releases/tag/v0.14.2
 [0.14.1]: https://github.com/zylyes/tavily-key/releases/tag/v0.14.1
 [0.14.0]: https://github.com/zylyes/tavily-key/releases/tag/v0.14.0
 [0.13.4]: https://github.com/zylyes/tavily-key/releases/tag/v0.13.4

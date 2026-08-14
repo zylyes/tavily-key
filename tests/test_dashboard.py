@@ -999,3 +999,110 @@ def test_update_check_loop_calls_handle(monkeypatch):
     t.join(1)
     assert len(calls) >= 1
     assert calls[0]["window_open"] is False
+
+
+# ── Key 别名 / 分组更新端点（P1-4）──────────────────────────────
+def test_api_keys_update_endpoint(client, monkeypatch, tmp_path):
+    """POST /api/keys/update 更新 alias/group_name，返回更新后的 key。"""
+    monkeypatch.setattr(dashboard, "get_settings", lambda: {"auth_token": ""})
+    p = _fresh_pool(tmp_path, monkeypatch)
+    p.add_key("tvly-aaa111222333")
+    r = client.post("/api/keys/update", json={"masked": "tvly-aaa1112****2333",
+                                              "alias": "生产", "group_name": "prod"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["key"]["alias"] == "生产" and body["key"]["group_name"] == "prod"
+    k = p.get_key("tvly-aaa1112****2333")
+    assert k.alias == "生产" and k.group_name == "prod"
+
+
+def test_api_keys_update_partial(client, monkeypatch, tmp_path):
+    """只提交 alias 时不改动 group_name（None = 不修改）。"""
+    monkeypatch.setattr(dashboard, "get_settings", lambda: {"auth_token": ""})
+    p = _fresh_pool(tmp_path, monkeypatch)
+    p.add_key("tvly-aaa111222333")
+    masked = "tvly-aaa1112****2333"
+    p.update_key(masked, alias="旧别名", group_name="旧分组")
+    r = client.post("/api/keys/update", json={"masked": masked, "alias": "新别名"})
+    assert r.status_code == 200
+    k = p.get_key(masked)
+    assert k.alias == "新别名" and k.group_name == "旧分组"
+
+
+def test_api_keys_update_missing_key_404(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(dashboard, "get_settings", lambda: {"auth_token": ""})
+    _fresh_pool(tmp_path, monkeypatch)
+    r = client.post("/api/keys/update", json={"masked": "tvly-nope****0000", "alias": "x"})
+    assert r.status_code == 404
+    assert r.json()["ok"] is False
+
+
+def test_api_keys_update_missing_masked_400(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(dashboard, "get_settings", lambda: {"auth_token": ""})
+    _fresh_pool(tmp_path, monkeypatch)
+    r = client.post("/api/keys/update", json={"alias": "x"})
+    assert r.status_code == 400
+    assert "masked" in r.json()["error"]
+
+
+# ── 项目预算端点（P1-3）─────────────────────────────────────────
+def test_api_projects_budgets_get(client, monkeypatch, tmp_path):
+    """GET /api/projects/budgets 返回各项目预算配置与用量状态。"""
+    import key_pool as kp_mod
+
+    monkeypatch.setattr(dashboard, "get_settings", lambda: {"auth_token": ""})
+    p = _fresh_pool(tmp_path, monkeypatch)
+    p.add_key("tvly-aaa111222333")
+    now = kp_mod.time.time()
+    conn = p._get_conn()
+    conn.execute(
+        "INSERT INTO request_log (key_masked, endpoint, credits_consumed, success, project_id, created_at) VALUES (?,?,?,?,?,?)",
+        ("tvly-aaa1112****2333", "search", 50, 1, "p-a", now),
+    )
+    conn.commit()
+    monkeypatch.setattr(kp_mod, "get_settings_fresh", lambda: {
+        "project_budgets": {"p-a": {"rpm": 10, "daily_credits": 100}},
+    })
+    r = client.get("/api/projects/budgets")
+    assert r.status_code == 200
+    budgets = r.json()["budgets"]
+    assert len(budgets) == 1 and budgets[0]["project_id"] == "p-a"
+    assert budgets[0]["usage_daily_credits"] == 50
+    assert budgets[0]["over_limit"] is False
+
+
+def test_api_projects_budgets_set(client, monkeypatch, tmp_path):
+    """POST /api/projects/budgets 保存配置并落盘（settings.project_budgets）。"""
+    import settings as settings_mod
+
+    monkeypatch.setattr(dashboard, "get_settings", lambda: {"auth_token": ""})
+    monkeypatch.setattr(settings_mod, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(settings_mod, "_cache", None)
+    monkeypatch.setattr(settings_mod, "DEFAULTS",
+                        {**settings_mod.DEFAULTS, "project_budgets": {}})
+    r = client.post("/api/projects/budgets", json={"budgets": {"p-a": {"rpm": 5, "daily_credits": 50}}})
+    assert r.status_code == 200
+    assert r.json()["project_budgets"] == {"p-a": {"rpm": 5, "daily_credits": 50}}
+    assert settings_mod.get_settings()["project_budgets"] == {"p-a": {"rpm": 5, "daily_credits": 50}}
+
+
+def test_api_projects_budgets_set_empty_clears(client, monkeypatch, tmp_path):
+    """POST 空对象 = 清除全部项目预算。"""
+    import settings as settings_mod
+
+    monkeypatch.setattr(dashboard, "get_settings", lambda: {"auth_token": ""})
+    monkeypatch.setattr(settings_mod, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setattr(settings_mod, "_cache", None)
+    monkeypatch.setattr(settings_mod, "DEFAULTS",
+                        {**settings_mod.DEFAULTS, "project_budgets": {}})
+    r = client.post("/api/projects/budgets", json={"budgets": {}})
+    assert r.status_code == 200
+    assert r.json()["project_budgets"] == {}
+
+
+def test_api_projects_budgets_set_invalid_type_400(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(dashboard, "get_settings", lambda: {"auth_token": ""})
+    _fresh_pool(tmp_path, monkeypatch)
+    r = client.post("/api/projects/budgets", json={"budgets": "not-a-dict"})
+    assert r.status_code == 400
