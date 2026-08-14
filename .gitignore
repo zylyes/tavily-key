@@ -52,3 +52,5 @@ Tavily.lnk
 .coverage.*
 .htmlcov/
 
+docs/plan/
+docs/优化计划.md
