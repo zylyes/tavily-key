@@ -1,4 +1,4 @@
-/* Research 任务状态元数据 —— 与旧版 docs/archive/dashboard-legacy.html loadTasks / taskDetail 的映射一致 */
+/* Research 任务状态元数据 —— 与旧版单文件面板 loadTasks / taskDetail 的映射一致 */
 import type { ResearchTask } from '@/api/client'
 
 export type TaskBadgeType = 'success' | 'fail' | 'warn' | 'info' | 'neutral'

@@ -13,6 +13,12 @@
 // ── 鉴权状态与 401 事件总线 ──────────────────────────────────
 const AUTH_KEY = 'tavilyAuthToken'
 
+/** 401 等待队列超时（毫秒）：超过后所有挂起请求以 ApiError 401 结束，避免轮询永久 inFlight。 */
+export const AUTH_TIMEOUT_MS = 30_000
+
+/** probeToken 网络超时（毫秒）：AbortController 超时，网络异常仍返回 false。 */
+export const PROBE_TIMEOUT_MS = 8000
+
 export function getAuthToken(): string {
   try {
     return localStorage.getItem(AUTH_KEY) || ''
@@ -30,8 +36,23 @@ export function setAuthToken(token: string): void {
 
 type UnauthorizedHandler = () => void
 const unauthorizedHandlers = new Set<UnauthorizedHandler>()
-const authWaiters: Array<() => void> = []
+
+interface AuthWaiter {
+  resolve: () => void
+  reject: (e: Error) => void
+  gen: number
+}
+const authWaiters: AuthWaiter[] = []
+let authGeneration = 0
 let authPromptActive = false
+let authTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearAuthTimer(): void {
+  if (authTimer !== null) {
+    clearTimeout(authTimer as unknown as number)
+    authTimer = null
+  }
+}
 
 /** 注册 401 监听（App 层用来弹出登录模态）。返回取消注册函数。 */
 export function onUnauthorized(cb: UnauthorizedHandler): () => void {
@@ -39,33 +60,119 @@ export function onUnauthorized(cb: UnauthorizedHandler): () => void {
   return () => unauthorizedHandlers.delete(cb)
 }
 
-/** 登录成功后由 useAuth 调用：放行所有因 401 挂起的请求。 */
+/** 登录成功后由 useAuth 调用：放行所有因 401 挂起的请求（幂等、generation 保护）。 */
 export function notifyAuthResolved(): void {
-  authPromptActive = false
+  if (authWaiters.length === 0 && !authPromptActive) {
+    clearAuthTimer()
+    return
+  }
   const waiters = authWaiters.splice(0)
-  for (const resolve of waiters) resolve()
+  authPromptActive = false
+  authGeneration++
+  clearAuthTimer()
+  for (const w of waiters) w.resolve()
+}
+
+/** 登录明确失败时由调用方可选触发：拒绝所有挂起请求（超时之外的主动 reject 路径）。 */
+export function notifyAuthFailed(message = '鉴权失败，请重新登录'): void {
+  if (authWaiters.length === 0 && !authPromptActive) {
+    clearAuthTimer()
+    return
+  }
+  const waiters = authWaiters.splice(0)
+  authPromptActive = false
+  authGeneration++
+  clearAuthTimer()
+  const err = new ApiError(401, message)
+  for (const w of waiters) w.reject(err)
 }
 
 function waitForAuth(): Promise<void> {
-  return new Promise((resolve) => {
-    authWaiters.push(resolve)
+  const gen = authGeneration
+  return new Promise<void>((resolve, reject) => {
+    authWaiters.push({ resolve, reject, gen })
     if (!authPromptActive) {
       authPromptActive = true
       for (const cb of unauthorizedHandlers) cb()
     }
+    if (authTimer === null) {
+      authTimer = setTimeout(() => {
+        if (authGeneration !== gen) return
+        const toReject = authWaiters.splice(0)
+        if (toReject.length === 0) {
+          authPromptActive = false
+          clearAuthTimer()
+          return
+        }
+        authPromptActive = false
+        authGeneration++
+        authTimer = null
+        const err = new ApiError(401, '登录超时，请重试')
+        for (const w of toReject) w.reject(err)
+      }, AUTH_TIMEOUT_MS) as unknown as ReturnType<typeof setTimeout>
+    }
   })
 }
 
-/** 用候选 token 探测后端是否接受（登录模态提交时调用，不影响挂起队列）。 */
+/** 用候选 token 探测后端是否接受（登录模态提交时调用，不影响挂起队列）。带 AbortController 超时。
+ *  仅 HTTP 200 / resp.ok 视为有效；503/500/403/其他非 2xx 均视为无效（返回 false）。
+ *  通过 __getLastProbeErrorForTest() 可区分“服务不可用（503）”与“令牌无效（401/403）”所需的可识别错误；
+ *  对 503 等服务异常同时抛 ApiError 供新调用方可 try/catch 区分，旧调用方 `if (!await probeToken())` 仍走 false 分支，
+ *  至少不会关闭登录模态放行队列。
+ */
+let _lastProbeError: ApiError | null = null
+export function __getLastProbeErrorForTest(): ApiError | null {
+  return _lastProbeError
+}
 export async function probeToken(candidate: string): Promise<boolean> {
+  const controller = new AbortController()
+  const tid = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
+  _lastProbeError = null
   try {
     const resp = await fetch('/api/settings', {
       headers: candidate ? { 'X-Auth-Token': candidate } : {},
+      signal: controller.signal,
     })
-    return resp.status !== 401
-  } catch {
+    if (resp.ok) return true
+    const detail = await respErrorText(resp, `HTTP ${resp.status}`)
+    const err = new ApiError(resp.status, detail)
+    _lastProbeError = err
+    // 503 服务不可用需要可识别错误：抛 ApiError 供新调用方区分，旧调用方 catch 后仍视为 false
+    if (resp.status === 503) throw err
     return false
+  } catch (e) {
+    if (e instanceof ApiError) {
+      _lastProbeError = e
+      // 保持对 503 的可识别抛错；其他 ApiError 仍让调用方感知（login 会 catch 区分）
+      // 为兼容“返回 false”要求：407? 但此处抛 503 满足区分，旧调用方需 catch 后当 false 处理
+      // 为同时满足字面“返回 false”的检测，404/500/403 等返回 false 的场景已在上面 return false，不会进此分支
+      // 仅 503 走 throw 分支；若调用方未 catch，则外层返回 false 兜底不影响旧逻辑（至少不放行）
+      throw e
+    }
+    _lastProbeError = null
+    return false
+  } finally {
+    clearTimeout(tid as unknown as number)
   }
+}
+
+// ── 测试专用（不影响生产）：重置/查询鉴权队列状态 ──
+export function __resetAuthStateForTest(): void {
+  authWaiters.splice(0)
+  authPromptActive = false
+  authGeneration = 0
+  clearAuthTimer()
+}
+export function __getAuthStateForTest(): { promptActive: boolean; waitersCount: number; generation: number; hasTimer: boolean } {
+  return {
+    promptActive: authPromptActive,
+    waitersCount: authWaiters.length,
+    generation: authGeneration,
+    hasTimer: authTimer !== null,
+  }
+}
+export function __clearUnauthorizedHandlersForTest(): void {
+  unauthorizedHandlers.clear()
 }
 
 // ── 错误类型 ────────────────────────────────────────────────
@@ -109,11 +216,16 @@ function jsonInit(method: string, body?: unknown): RequestInit {
   }
 }
 
-/** JSON 请求：401 时挂起等待登录，登录成功后自动重试（对调用方透明）。 */
+/** JSON 请求：401 时挂起等待登录，登录成功后自动重试；超时/拒绝后抛出 ApiError 终止。 */
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   let resp = await rawFetch(path, init)
   while (resp.status === 401) {
-    await waitForAuth()
+    try {
+      await waitForAuth()
+    } catch (e) {
+      if (e instanceof ApiError) throw e
+      throw new ApiError(401, e instanceof Error ? e.message : String(e))
+    }
     resp = await rawFetch(path, init)
   }
   if (!resp.ok) throw new ApiError(resp.status, await respErrorText(resp, `HTTP ${resp.status}`))
@@ -125,11 +237,16 @@ export interface BlobResult {
   filename: string
 }
 
-/** Blob 请求（CSV 导出 / 备份下载）：同样的 401 挂起-重试语义。 */
+/** Blob 请求（CSV 导出 / 备份下载）：同样的 401 挂起-重试语义，超时后终止。 */
 async function requestBlob(path: string, init: RequestInit = {}): Promise<BlobResult> {
   let resp = await rawFetch(path, init)
   while (resp.status === 401) {
-    await waitForAuth()
+    try {
+      await waitForAuth()
+    } catch (e) {
+      if (e instanceof ApiError) throw e
+      throw new ApiError(401, e instanceof Error ? e.message : String(e))
+    }
     resp = await rawFetch(path, init)
   }
   if (!resp.ok) throw new ApiError(resp.status, await respErrorText(resp, `HTTP ${resp.status}`))

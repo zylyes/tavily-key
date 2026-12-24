@@ -1493,3 +1493,111 @@ def test_cooldown_propagation_concurrent(tmp_path):
         p1.close_all_connections()
         p2.close_all_connections()
         KeyPool._instance = None
+
+
+# ── 加密后端不可用时拒绝写入 ────────────────────────────────────
+def test_add_key_fails_when_encryption_unavailable(pool, monkeypatch):
+    """加密后端不可用时新增 Key 明确失败且数据库不写入明文。"""
+    import security as sec_mod
+
+    # 强制后端为 None（模拟非 Windows 且未安装 cryptography）
+    monkeypatch.setattr(sec_mod, "_backend", None)
+    monkeypatch.setattr(sec_mod, "_get_backend", lambda: None)
+    monkeypatch.setattr(sec_mod, "available", lambda: False)
+    with pytest.raises(RuntimeError, match="backend"):
+        pool.add_key(KEY1)
+    # 数据库未写入
+    assert pool.get_key(MASK1) is None
+    # 批量添加同样失败且不写半数
+    with pytest.raises(RuntimeError):
+        pool.add_keys_batch([KEY1, KEY2])
+    assert pool.get_key(MASK1) is None
+    assert pool.get_key(MASK2) is None
+
+
+def test_add_key_old_plaintext_still_readable_when_backend_unavailable(pool, monkeypatch):
+    """保留旧明文读取兼容性：无后端时已存明文仍可读取。"""
+    import security as sec_mod
+
+    # 先正常写入一条（后端可用时）
+    pool.add_key(KEY1)
+    conn = pool._get_conn()
+    # 模拟旧版本明文：把加密后的值改回明文
+    conn.execute("UPDATE api_keys SET key=? WHERE masked=?", (KEY1, MASK1))
+    conn.commit()
+    # 切换为无后端
+    monkeypatch.setattr(sec_mod, "_backend", None)
+    monkeypatch.setattr(sec_mod, "_get_backend", lambda: None)
+    monkeypatch.setattr(sec_mod, "available", lambda: False)
+    # 读取仍能得到明文
+    k = pool.get_key(MASK1)
+    assert k is not None and k.key == KEY1
+
+
+# ── 完整明文 Key 删除（通过解密定位 masked）──────────────────────
+def test_remove_by_full_key(pool):
+    """remove_key 支持完整明文 Key，通过解密行定位 masked，返回实际删除数量。"""
+    pool.add_key(KEY1)
+    assert pool.get_key(MASK1) is not None
+    n = pool.remove_key(KEY1)  # 传入完整明文
+    assert n == 1
+    assert pool.get_key(MASK1) is None
+    # 未找到返回 0
+    assert pool.remove_key(KEY1) == 0
+    # masked 删除仍可用
+    pool.add_key(KEY1)
+    assert pool.remove_key(MASK1) == 1
+    assert pool.get_key(MASK1) is None
+
+
+def test_remove_by_full_key_batch(pool):
+    """批量添加后，完整 Key 删除能逐个定位。"""
+    pool.add_keys_batch([KEY1, KEY2])
+    assert pool.remove_key(KEY2) == 1
+    assert pool.get_key(MASK2) is None
+    assert pool.get_key(MASK1) is not None
+    assert pool.remove_key(KEY1) == 1
+    assert pool.get_key(MASK1) is None
+
+
+def test_remove_key_returns_zero_when_not_found(pool):
+    """删除不存在的 Key 返回 0（供 CLI 判断非零失败）。"""
+    pool.add_key(KEY1)
+    assert pool.remove_key("tvly-notexist****0000") == 0
+    assert pool.remove_key("tvly-notexist111222333") == 0
+
+
+def test_add_keys_batch_rollback_on_error(pool, monkeypatch):
+    """批量中途加密异常不留下未提交事务，下次 commit 正常。"""
+    import key_pool as kp_mod
+    orig_enc = kp_mod.encrypt_text
+    def bad_enc(s):
+        if "FAIL" in s:
+            raise RuntimeError("encrypt fail")
+        return orig_enc(s)
+    monkeypatch.setattr(kp_mod, "encrypt_text", bad_enc)
+    # 批次含失败项：应抛错且不留下半提交
+    with pytest.raises(RuntimeError):
+        pool.add_keys_batch([KEY1, "tvly-FAIL999888777"])
+    # 事务已回滚，count 应为 0
+    assert pool.get_key(MASK1) is None
+    # 后续单独 add/commit 应正常
+    pool.add_key(KEY1)
+    assert pool.get_key(MASK1) is not None
+    pool.add_key(KEY2)
+    assert pool.get_key(MASK2) is not None
+
+
+def test_remove_key_with_stars_in_plaintext(pool):
+    """完整 Key 即使包含 `****` 也能删除（先 masked 精确，再明文扫描）。"""
+    key_with_stars = "tvly-****badkey12345"
+    pool.add_key(key_with_stars)
+    masked = pool.list_keys()[0].masked
+    # 用完整明文删除（包含 ****）
+    assert pool.remove_key(key_with_stars) == 1
+    assert pool.get_key(masked) is None
+    # 再加一次，用 masked 删除仍可用
+    pool.add_key(key_with_stars)
+    masked2 = pool.list_keys()[0].masked
+    assert pool.remove_key(masked2) == 1
+    assert pool.get_key(masked2) is None

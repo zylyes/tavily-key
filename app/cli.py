@@ -29,7 +29,10 @@ def cmd_add(args):
 
 
 def cmd_remove(args):
-    pool.remove_key(args.key)
+    n = pool.remove_key(args.key)
+    if n == 0:
+        print(f"Key not found: {args.key}")
+        sys.exit(1)
     print(f"Removed key: {args.key}")
 
 
@@ -211,9 +214,22 @@ def cmd_proxy(args):
 
 def cmd_backup(args):
     """备份 data/ 关键文件为 zip。"""
+    import sys as _sys
+
     from backup import backup_to
 
-    dest = backup_to(args.path)
+    try:
+        dest = backup_to(args.path)
+    except RuntimeError as e:
+        msg = str(e)
+        if "already in progress" in msg.lower() or "maintenance" in msg.lower():
+            print(f"备份失败: {msg}（另一备份/恢复正在进行，请稍后重试）")
+            _sys.exit(1)
+        print(f"备份失败: {e}")
+        _sys.exit(1)
+    except Exception as e:  # noqa: BLE001
+        print(f"备份失败: {e}")
+        _sys.exit(1)
     print(f"备份完成: {dest}")
     print("备份内容：config.json、tavily_keys.db(+wal，research 任务映射与看板缓存")
     print("已并入其中)、旧版 research_keys.json / research_tasks_cache.json（存在时）、")
@@ -222,10 +238,29 @@ def cmd_backup(args):
 
 def cmd_restore(args):
     """从备份 zip 恢复 data/。建议先停止 MCP/搜索代理/面板，避免文件占用。"""
-    from backup import restore_from
+    import sys as _sys
 
+    from backup import is_cross_process_maintenance, is_restore_locked, restore_from
+
+    # 跨进程预检：恢复/维护进行中直接拒绝，避免与另一进程并发
+    try:
+        if is_cross_process_maintenance() or is_restore_locked():
+            print("恢复失败: another backup/restore is already in progress（另一恢复/维护正在进行）")
+            _sys.exit(1)
+    except Exception:
+        pass
     try:
         n = restore_from(args.zip)
+    except RuntimeError as e:
+        msg = str(e)
+        if "already in progress" in msg.lower():
+            print(f"恢复失败: {msg}（另一备份/恢复正在进行）")
+            _sys.exit(1)
+        if "maintenance" in msg.lower() or "corrupted" in msg.lower():
+            print(f"恢复失败: {msg}（服务处于维护状态，需人工介入）")
+            _sys.exit(1)
+        print(f"恢复失败: {e}")
+        return
     except Exception as e:  # noqa: BLE001
         print(f"恢复失败: {e}")
         return

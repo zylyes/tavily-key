@@ -5,6 +5,35 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.0.0] - 2026-12-24
+
+### ⚠️ Breaking Changes
+
+- **Dashboard 鉴权收紧**：`/api/*` 仅接受 `X-Auth-Token` 请求头，`query string ?token=` 已移除，携带 `?token=` 将返回 `401`。
+- **server 模式强制鉴权**：`mode=server` 必须配置非空 `auth_token`，否则所有 `/api/*` 返回 `503`；`config.json` 损坏时同样 fail-closed 返回 `503`，不会回退为无鉴权。
+- **备份默认不含 Fernet 密钥**：备份 zip 默认不再包含 `.tavily-secret.key`，跨机器恢复已加密 Key 需单独安全迁移该文件；请勿再声称备份包含该文件。
+- **备份数据库一致性快照**：`tavily_keys.db` 改用 SQLite Online Backup API 生成一致性快照，不再单独打包 `db-wal`（旧备份含 `db-wal` 仍兼容恢复）。
+- **CLI remove 严格化**：`remove` 支持完整 Key 与脱敏 Key 两种入参，找不到匹配时返回失败（非静默成功）。
+
+### Security
+
+- **配置保存原子化与严格校验**：`config.json` 保存改为跨进程锁 + 临时文件 + `fsync` + 权限保持 + 原子替换；损坏/非对象/非法 schema 配置 fail-closed（拒绝覆盖、鉴权返回 503）；进程内缓存按文件指纹变化立即重载，修复外部截断后仍信任旧值导致鉴权绕过的问题。
+- **加密后端加固**：fernet 密钥缺失时通过跨进程锁原子创建，竞争进程复用已有密钥；密钥为空/截断/无效时直接报错，不再静默重建导致密钥轮换；可用加密后端缺失时拒绝新增 Key，不再明文降级写入；POSIX 密钥/配置文件强制 `0600` 并后验权限。
+- **备份恢复加固**：恢复前在 staging 校验 SQLite `integrity_check` 与配置 schema，失败自动回滚并保留恢复前副本；恢复期间暂停后台写入（维护闸门）；`/api/restore` 限制 256MiB、流式写入临时文件并做跨进程并发防护。
+- **部署脚本机密隔离**：`install.sh` 复制源码时排除 `data/`、`.venv/`、数据库、日志、`.env*`、`.tavily-secret.key` 等；重跑保留已有 `data/config.json`（仅显式 `--token` 更新 auth_token）；systemd 使用 `.venv` 解释器并以 `--server` 启动；自定义 `--dir` 同时替换两个 service 路径。
+
+### Fixed
+
+- **端口自检不再反复 spawn `netstat`**：MCP / 搜索代理状态轮询（前端每 5 秒）原先经 `_find_pid_on_port()` 调用 `netstat -ano`，且缓存 TTL（3s）短于轮询间隔导致缓存必然失效、每轮都拉起外部进程，托盘常驻时影响关机流程。现抽到 `app/port_probe.py`：socket 探测端口存活 + `psutil.net_connections(kind="tcp")` 进程内定位监听 PID（新增 `psutil>=5.9` 依赖），移除短 TTL 缓存；新增端口探测与「不 spawn 子进程」回归测试。
+- **前端 401 等待超时**：鉴权等待队列增加超时、拒绝、队列清理与 generation；`probeToken` 增加 AbortController 超时，登录失败/超时后请求正常结束且轮询恢复可用。
+- **CLI remove 与批量导入**：完整 Key 删除按解密值定位，未找到返回失败而非静默成功；`add_keys_batch` 显式回滚防止半提交残留；`POST /api/keys/remove` 未命中返回 404。
+- **Windows 构建脚本失败退出码**：`build_win.bat` 构建失败时返回非零退出码，不再误报成功。
+
+### Changed
+
+- **文档同步**：更新 API 与开发指南文档（鉴权头/移除 query token、备份不含密钥、v1.0 行为）；修复旧版单文件面板相关过时路径描述。
+- **仓库整洁**：新增 `.gitattributes` 统一行尾策略；`.gitignore` 补充 `.mypy_cache/`、`.ruff_cache/`、`*.tsbuildinfo` 与工作进度目录。
+
 ## [0.15.0] - 2026-08-14
 
 ### Added
@@ -680,6 +709,7 @@
 - `_classify_error` 扩展为 auth / quota / rate / other 四类
 - 数据库 schema 新增 `is_exhausted`、`plan`、`plan_usage`、`plan_limit`、`usage_synced_at`、`request_id` 列（自动迁移兼容旧库）
 
+[1.0.0]: https://github.com/zylyes/tavily-key/releases/tag/v1.0.0
 [0.15.0]: https://github.com/zylyes/tavily-key/releases/tag/v0.15.0
 [0.14.3]: https://github.com/zylyes/tavily-key/releases/tag/v0.14.3
 [0.14.2]: https://github.com/zylyes/tavily-key/releases/tag/v0.14.2

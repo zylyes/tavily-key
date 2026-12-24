@@ -1,13 +1,14 @@
 """API 路由：部署设置 / 开机自启 / 数据备份与恢复。"""
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 router = APIRouter()
+
+MAX_RESTORE_SIZE = 256 * 1024 * 1024
 
 
 @router.get("/api/settings")
@@ -64,6 +65,11 @@ def api_backup():
     try:
         dest = backup_to()
         return FileResponse(str(dest), media_type="application/zip", filename=dest.name)
+    except RuntimeError as e:
+        msg = str(e).lower()
+        if "already in progress" in msg or "maintenance" in msg:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=503)
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
     except Exception as e:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
@@ -72,28 +78,99 @@ def api_backup():
 async def api_restore(request: Request):
     """从上传的备份 zip 恢复 data/。
 
-    先停 MCP / 搜索代理子进程并释放本进程 DB 连接（Windows 文件占用会阻止
-    rename），随后解压；完成后刷新配置缓存，子进程由用户在面板重新启动。
+    - 限制上传体积 256 MiB（先检查 Content-Length，再分块流式写入临时文件，超限立即拒绝并清理）
+    - 使用 UUID 临时文件，finally 清理
+    - 维护闸门：恢复前设置 maintenance，停止后台循环与子进程，关闭连接；
+      完成/失败都清除 maintenance，防止并发 restore
+    - 跨进程保护由 backup.restore_from 内部的跨进程锁/维护标记保证
     """
     import tempfile
+    import uuid
 
     from backup import restore_from
-    from dashboard import _api_cache, mcp_manager, pool, proxy_manager
+    from dashboard import (
+        _api_cache,
+        _restore_lock,
+        enter_maintenance,
+        exit_maintenance,
+        mcp_manager,
+        pool,
+        proxy_manager,
+    )
     from settings import reload as reload_settings
 
+    # 并发恢复防护：非阻塞获取锁，失败返回 409
+    if not _restore_lock.acquire(blocking=False):
+        return JSONResponse(status_code=409, content={"ok": False, "error": "restore already in progress"})
+    enter_maintenance()
+    tmp: Path | None = None
     try:
-        data = await request.body()
-        if not data:
+        # Content-Length 预检（避免超大请求直接读）
+        clen = request.headers.get("content-length")
+        if clen is not None:
+            try:
+                if int(clen) > MAX_RESTORE_SIZE:
+                    return JSONResponse({"ok": False, "error": "backup too large"}, status_code=413)
+            except (ValueError, TypeError):
+                pass
+
+        # 分块流式写入临时文件，超限立即拒绝并清理（不使用 await request.body()）
+        tmp = Path(tempfile.gettempdir()) / f"tavily-restore-{uuid.uuid4().hex}.zip"
+        total = 0
+        try:
+            with open(tmp, "wb") as f:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_RESTORE_SIZE:
+                        break
+                    f.write(chunk)
+        except Exception as e:  # noqa: BLE001
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                tmp = None
+            return JSONResponse({"ok": False, "error": f"上传失败: {e}"}, status_code=400)
+
+        if total > MAX_RESTORE_SIZE:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                tmp = None
+            return JSONResponse({"ok": False, "error": "backup too large"}, status_code=413)
+
+        if total == 0 or tmp is None or not tmp.exists() or tmp.stat().st_size == 0:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                tmp = None
             return JSONResponse({"ok": False, "error": "请选择备份文件"}, status_code=400)
-        tmp = Path(tempfile.gettempdir()) / f"tavily-restore-{int(time.time())}.zip"
-        tmp.write_bytes(data)
+
         mcp_manager.stop()
         proxy_manager.stop()
         pool.close_all_connections()
         # research 存储与 KeyPool 共用同一 SQLite 文件，同样需先释放句柄
-        from mcp_server import research_store
-        research_store.close_all_connections()
-        n = restore_from(tmp)
+        try:
+            from mcp_server import research_store
+            research_store.close_all_connections()
+        except Exception:
+            pass
+        try:
+            n = restore_from(tmp)
+        except RuntimeError as e:
+            msg = str(e).lower()
+            if "already in progress" in msg:
+                return JSONResponse({"ok": False, "error": str(e)}, status_code=409)
+            if "maintenance" in msg or "corrupted" in msg:
+                return JSONResponse({"ok": False, "error": str(e)}, status_code=503)
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
         reload_settings()
         # 恢复后重置进程内运行时状态：限流桶/用量缓存/重计算缓存（数据库可能
         # 换了 key 集合与用量），并广播失效信号让子进程同步清缓存
@@ -101,4 +178,20 @@ async def api_restore(request: Request):
         _api_cache.clear()
         return {"ok": True, "restored": n}
     except Exception as e:  # noqa: BLE001
+        msg = str(e).lower()
+        if "already in progress" in msg:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=409)
+        if "maintenance" in msg or "corrupted" in msg:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=503)
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        exit_maintenance()
+        try:
+            _restore_lock.release()
+        except Exception:
+            pass

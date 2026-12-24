@@ -8,14 +8,13 @@
 from __future__ import annotations
 
 import os
-import socket
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 from paths import runtime_dir
+from port_probe import find_pid_on_port, is_port_open
 from settings import get_settings, proxy_url, proxy_urls
 
 _lock = threading.Lock()
@@ -71,49 +70,14 @@ def _entry_args() -> list[str]:
     return [_python_exe(), str(Path(__file__).resolve().parent / "dashboard.py"), "--proxy"]
 
 
-def is_port_open(host: str, port: int) -> bool:
-    """检查端口是否已被监听。"""
-    try:
-        with socket.create_connection((host, port), timeout=1):
-            return True
-    except OSError:
-        return False
-
-
-# 前端每 5 秒轮询 /api/proxy/status，netstat 是重量级子进程调用；
-# 缓存端口 PID 查询结果（TTL 3s），避免每次都 spawn netstat。
-_pid_cache: dict = {"ts": 0.0, "port": None, "pid": None}
-_PID_CACHE_TTL = 3.0
-
-
 def _find_pid_on_port(port: int, force: bool = False) -> int | None:
-    """通过 netstat 找到监听指定端口的真实进程 PID。
+    """定位监听指定端口的真实进程 PID（psutil 进程内查询，不再 spawn netstat）。
 
     Windows 上 .venv 的 python.exe 是 launcher，Popen 返回的 PID 是
     launcher 的（会很快退出），因此以端口为准定位真实服务进程。
+    force 参数保留兼容旧调用方（已无缓存）。
     """
-    now = time.time()
-    if not force and now - _pid_cache["ts"] < _PID_CACHE_TTL and _pid_cache.get("port") == port:
-        return _pid_cache["pid"]
-    try:
-        # Windows 下面板（Tavily.exe --noconsole）无控制台窗口：spawn 外部
-        # console 程序（netstat）必须带 CREATE_NO_WINDOW，否则前端每 5 秒
-        # 轮询 /api/proxy/status 都会弹出一个命令行窗口又马上关闭。
-        out = subprocess.run(
-            ["netstat", "-ano"], capture_output=True, text=True, timeout=5,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        ).stdout
-        pid = None
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 5 and parts[0].upper() in ("TCP", "TCP6"):
-                if parts[1].endswith(f":{port}") and "LISTENING" in line.upper():
-                    pid = int(parts[-1])
-                    break
-        _pid_cache.update({"ts": now, "port": port, "pid": pid})
-        return pid
-    except Exception:  # noqa: BLE001
-        return None
+    return find_pid_on_port(port)
 
 
 def status() -> dict:

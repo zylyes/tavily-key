@@ -1,8 +1,8 @@
 import { ref } from 'vue'
 
 /* ═══════════════════════════════════════════════════════════════
-   webview.ts —— pywebview 套壳集成（逐字协议，参考旧前端
-   docs/archive/dashboard-legacy.html 1162–1202 行）
+   webview.ts —— pywebview 套壳集成（逐字协议，沿用旧版单文件面板
+   dashboard.html 的桥接约定；该文件已于 v0.8.0 移除、无归档）
    - window.pywebview.api: minimize / toggle_maximize / close /
      resize(dir) / start_drag
    - 桥接脚本在页面脚本之后才注入（派发 pywebviewready 事件），

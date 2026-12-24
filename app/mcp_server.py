@@ -88,7 +88,16 @@ def _save_research_key(request_id: str, masked: str, params: dict | None = None)
 
     内存缓存立即生效；同步写入 SQLite（提交为低频操作，无需延迟合并写盘；
     无 1000 条上限，超龄任务映射永久保留可查询）。
+    维护期间拒绝写入（跨进程 marker）。
     """
+    try:
+        from backup import is_cross_process_maintenance, is_restore_locked
+
+        if is_cross_process_maintenance() or is_restore_locked():
+            _log.warning("maintenance in progress, skip save research key %s", request_id)
+            return
+    except Exception:
+        pass
     with _research_keys_lock:
         _research_keys[request_id] = {"masked": masked, "params": params or {}}
     try:
@@ -98,6 +107,22 @@ def _save_research_key(request_id: str, masked: str, params: dict | None = None)
 
 
 _load_research_keys()
+
+
+def _check_maintenance() -> str | None:
+    """跨进程维护检测：恢复期间 writer 应拒绝。
+
+    返回错误 JSON 串则调用方应直接返回；返回 None 则可继续。
+    不含密钥内容，仅检测 marker 文件。
+    """
+    try:
+        from backup import is_cross_process_maintenance, is_restore_locked
+
+        if is_cross_process_maintenance() or is_restore_locked():
+            return json.dumps({"error": "service unavailable: maintenance in progress"}, ensure_ascii=False)
+    except Exception:
+        pass
+    return None
 
 
 def _key_strategy() -> str:
@@ -379,6 +404,10 @@ def _run_with_retry(endpoint: str, fn, on_success: Callable[[str, Any], None] | 
     - source：请求来源标记（mcp 默认 / proxy），写入 request_log 便于筛选。
     - project_id：项目归属；None 时读 mcp_project_id 配置（代理显式传空）。
     """
+    # 跨进程维护闸门：恢复期间拒绝写入（含 record_request）
+    _m = _check_maintenance()
+    if _m is not None:
+        return _m
     if project_id is None:
         project_id = (get_settings_fresh().get("mcp_project_id") or "")
     # P1-3：项目预算检查（本地配额模型，纯只读 check_project_budget）。
@@ -856,13 +885,16 @@ _RESEARCH_OUTPUT_LENGTHS = ("short", "standard", "long")
 
 
 def _research_impl(input: str, model: str, citation_format: str,
-                   include_domains: list[str] | None, exclude_domains: list[str] | None,
-                   wait: bool, timeout: float | None, poll_interval: float,
-                   output_length: str = "standard",
-                   output_schema: dict | None = None,
-                   max_sources: int | None = None,
-                   max_subsources: int | None = None) -> str:
+                    include_domains: list[str] | None, exclude_domains: list[str] | None,
+                    wait: bool, timeout: float | None, poll_interval: float,
+                    output_length: str = "standard",
+                    output_schema: dict | None = None,
+                    max_sources: int | None = None,
+                    max_subsources: int | None = None) -> str:
     """tavily_research 的同步实现，在线程池中执行，避免阻塞 MCP 事件循环。"""
+    _m = _check_maintenance()
+    if _m is not None:
+        return _m
     t0 = time.time()
     kwargs: dict[str, Any] = {}
     if include_domains:

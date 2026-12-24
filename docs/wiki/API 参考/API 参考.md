@@ -9,9 +9,8 @@
   - [Base URL](#base-url)
   - [数据格式](#数据格式)
 - [鉴权](#鉴权)
-  - [X-Auth-Token 请求头](#x-auth-token-请求头)
-  - [token 查询参数](#token-查询参数)
-  - [Host 白名单校验（未启用令牌时）](#host-白名单校验未启用令牌时)
+  - [X-Auth-Token 请求头（唯一鉴权方式）](#x-auth-token-请求头唯一鉴权方式)
+  - [Host 白名单校验（未启用令牌且 local 模式时）](#host-白名单校验未启用令牌且-local-模式时)
 - [响应格式](#响应格式)
   - [成功响应](#成功响应)
   - [错误响应](#错误响应)
@@ -31,22 +30,26 @@ Tavily Key Pool Dashboard 对外提供两类接口：
 
 本页面向集成方和客户端开发者，介绍调用 API 前的必要基础：Base URL、鉴权方式、响应格式、端点组织与错误码约定。具体端点签名与 MCP 工具清单分别见《REST API 端点》与《MCP 工具参考》页面。
 
-下图为一次 `/api/*` 请求的完整处理流程：
+下图为一次 `/api/*` 请求的完整处理流程（`query string ?token=` 已不再认证；`server` 模式空 `auth_token` 或损坏配置 fail-closed 返回 `503`）：
 
 ```mermaid
 flowchart TD
     A[客户端] -->|HTTP 请求| B[FastAPI 应用]
-    B --> C{已配置 auth_token?}
-    C -->|是| D{X-Auth-Token 匹配?}
-    D -->|否| E[401 unauthorized]
-    D -->|是| F[路由分发]
-    C -->|否| G{Host 白名单校验}
-    G -->|拒绝| H[403 forbidden host]
-    G -->|通过| F
-    F --> I[TTL 缓存]
-    F --> J[KeyPool / mcp_manager / proxy_manager]
-    I --> K[JSON 响应]
-    J --> K
+    B --> C{config 损坏?}
+    C -->|是| Z[503 service unavailable]
+    C -->|否| D{已配置 auth_token?}
+    D -->|是| E{X-Auth-Token 匹配?}
+    E -->|否| F[401 unauthorized]
+    E -->|是| G[路由分发]
+    D -->|否| H{mode == server?}
+    H -->|是| Z
+    H -->|否| I{Host 白名单校验}
+    I -->|拒绝| J[403 forbidden host]
+    I -->|通过| G
+    G --> K[TTL 缓存]
+    G --> L[KeyPool / mcp_manager / proxy_manager]
+    K --> M[JSON 响应]
+    L --> M
 ```
 
 ## 基础信息
@@ -70,8 +73,9 @@ Base URL 由部署形态决定（部署模式在 `config.json` 中配置，读�
 
 面板通过 `config.json` 中的 `auth_token` 字段控制访问鉴权。该字段在 <a href="file://app/dashboard.py">app/dashboard.py</a> 的 HTTP 中间件中校验：
 
-- **已设置 `auth_token`**：所有 `/api/*` 请求必须携带有效令牌，否则返回 `401 {"ok": false, "error": "unauthorized"}`。
-- **未设置 `auth_token`**（默认）：不校验令牌，但启用 Host 白名单校验（见下文）。
+- **已设置 `auth_token`**：所有 `/api/*` 请求必须携带 `X-Auth-Token` 请求头且值匹配，否则返回 `401 {"ok": false, "error": "unauthorized"}`；`query string ?token=` 已不再认证。
+- **未设置 `auth_token`**：`server` 模式必须配置非空 `auth_token`，否则所有 `/api/*` 返回 `503 {"ok": false, "error": "service unavailable: auth not configured"}`；`local` 模式不校验令牌，但启用 Host 白名单校验（见下文）。
+- **损坏配置**：`config.json` 解析失败或非法时 fail-closed，所有 `/api/*` 返回 `503 {"ok": false, "error": "service unavailable"}`，不会回退为空鉴权。
 
 ```json
 {
@@ -79,24 +83,16 @@ Base URL 由部署形态决定（部署模式在 `config.json` 中配置，读�
 }
 ```
 
-### X-Auth-Token 请求头
+### X-Auth-Token 请求头（唯一鉴权方式）
 
-推荐通过请求头携带令牌：
+仅支持通过请求头携带令牌（`query string ?token=` 已移除，不再认证）：
 
 ```bash
 curl -H "X-Auth-Token: your-auth-token" \
      http://127.0.0.1:8000/api/keys
 ```
 
-### token 查询参数
-
-请求头不可用（如浏览器直接访问）时，可退化为查询参数：
-
-```bash
-curl "http://127.0.0.1:8000/api/keys?token=your-auth-token"
-```
-
-令牌校验使用 `secrets.compare_digest` 做常量时间比较，避免时序侧信道攻击；请求头优先于查询参数。核心实现节选：
+令牌校验使用 `secrets.compare_digest` 做常量时间比较，避免时序侧信道攻击。核心实现节选（已移除 `query_params.get("token")` 旁路）：
 
 ```python
 @app.middleware("http")
@@ -104,15 +100,13 @@ async def auth_middleware(request: Request, call_next):
     token = (get_settings().get("auth_token") or "").strip()
     if token and request.url.path.startswith("/api/"):
         provided = request.headers.get("X-Auth-Token") or ""
-        if not provided:
-            provided = request.query_params.get("token") or ""
         if not secrets.compare_digest(provided, token):
             return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
 ```
 
-### Host 白名单校验（未启用令牌时）
+### Host 白名单校验（未启用令牌且 local 模式时）
 
-未启用令牌时，中间件叠加一层 Host 校验，用于防御 DNS rebinding 攻击：拒绝带点的外部域名 Host，仅放行本地回环（`localhost`、`127.0.0.1`、`::1`）、本机局域网 IP、裸主机名、`.local` / `.localhost` 后缀以及配置的对外域名：
+`local` 模式且未启用令牌时，中间件叠加一层 Host 校验，用于防御 DNS rebinding 攻击：拒绝带点的外部域名 Host，仅放行本地回环（`localhost`、`127.0.0.1`、`::1`）、本机局域网 IP、裸主机名、`.local` / `.localhost` 后缀以及配置的对外域名。`server` 模式未配置 `auth_token` 或配置损坏时不进入此分支，直接返回 `503` fail-closed：
 
 ```bash
 # 以下请求会返回 403 {"ok": false, "error": "forbidden host"}
@@ -224,9 +218,9 @@ curl -N http://127.0.0.1:8000/mcp \
 | 404 | `not_found` | 端点路径不存在 | 检查请求路径 |
 | 429 | `rate_limited` | 请求过于频繁（上游限流） | 降低调用频率，等待后重试 |
 | 432 | `invalid_api_key` | 上游 Tavily API Key 无效 | 检查 Key 池中对应 Key 的状态 |
-| 503 | `service_unavailable` | 上游服务不可用或子进程未运行 | 检查 MCP / 代理子进程状态并重启 |
+| 503 | `service_unavailable` / `service unavailable: auth not configured` | 上游服务不可用或子进程未运行；或 `server` 模式未配置 `auth_token` / 配置损坏 fail-closed | 检查 MCP / 代理子进程状态并重启；`server` 模式请配置非空 `auth_token` 并修复 `config.json` |
 
-其中 `401`、`403` 由面板的鉴权中间件直接产生；`432`、`429`、`503` 等上游 Tavily API 错误码会经 MCP / 代理服务按标准 HTTP 语义透传给调用方。
+其中 `401`、`403`、`503`（鉴权 fail-closed）由面板的鉴权中间件直接产生；`432`、`429`、`503`（上游）等 Tavily API 错误码会经 MCP / 代理服务按标准 HTTP 语义透传给调用方。
 
 ## 相关源代码
 

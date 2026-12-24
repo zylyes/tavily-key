@@ -35,8 +35,10 @@ def api_keys_add(payload: dict = Body(...)):
 def api_keys_remove(payload: dict = Body(...)):
     from dashboard import _api_cache, pool
 
-    pool.remove_key(payload["masked"])
+    n = pool.remove_key(payload["masked"])
     _api_cache.invalidate("logs:")
+    if n == 0:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "key not found"})
     return {"ok": True}
 
 

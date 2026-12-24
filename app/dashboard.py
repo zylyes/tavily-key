@@ -29,10 +29,39 @@ from settings import (
 )
 from tray import NIIF_WARNING, TrayIcon
 
+# ── 恢复维护闸门（进程内）─────────────────────────────────────
+_maintenance_lock = threading.Lock()
+_maintenance = False
+_restore_lock = threading.Lock()
+
+
+def enter_maintenance() -> None:
+    global _maintenance
+    with _maintenance_lock:
+        _maintenance = True
+
+
+def exit_maintenance() -> None:
+    global _maintenance
+    with _maintenance_lock:
+        _maintenance = False
+
+
+def is_maintenance() -> bool:
+    with _maintenance_lock:
+        return _maintenance
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """服务生命周期：启动时按配置自动拉起 MCP 服务，关闭时清理。"""
+    # 启动：恢复未完成的备份恢复（崩溃后自动回滚或完成，manifest 持久化）
+    try:
+        from backup import recover_pending_restore
+
+        recover_pending_restore()
+    except Exception:  # noqa: BLE001
+        pass
     # 启动：清理自动更新残留（旧版备份 backup-old / 过期临时更新目录 / pending 标记）
     try:
         from updater import cleanup_after_update
@@ -120,6 +149,8 @@ def _anomaly_notify_loop(stop_event: threading.Event) -> None:
     first = True
     while not stop_event.wait(30 if first else interval):
         first = False
+        if is_maintenance():
+            continue
         try:
             check_and_notify(pool, tray=_TRAY.get("icon"))
         except Exception:  # noqa: BLE001
@@ -165,6 +196,8 @@ def _service_watchdog_loop(stop_event: threading.Event) -> None:
         ("搜索代理", proxy_manager),
     )
     while not stop_event.wait(_WATCHDOG_INTERVAL):
+        if is_maintenance():
+            continue
         for label, mgr in services:
             try:
                 if not mgr.want_running():
@@ -205,6 +238,8 @@ def _auto_backup_loop(stop_event: threading.Event) -> None:
 
     log = get_logger("autobackup")
     while not stop_event.wait(_AUTOBACKUP_CHECK_INTERVAL):
+        if is_maintenance():
+            continue
         try:
             from backup import auto_backup
 
@@ -261,6 +296,8 @@ def _update_check_loop(stop_event: threading.Event) -> None:
         first = False
         if stop_event.wait(delay):
             return
+        if is_maintenance():
+            continue
         try:
             if not bool(get_settings().get("update_check_enabled", True)):
                 continue  # 配置关闭自动检查
@@ -316,6 +353,8 @@ def _usage_sync_loop(stop_event: threading.Event) -> None:
     first = True
     while not stop_event.wait(_USAGE_SYNC_FIRST_DELAY if first else interval):
         first = False
+        if is_maintenance():
+            continue
         try:
             results = pool.sync_usage()
             recovered = [r["masked"] for r in results if r.get("recovered")]
@@ -436,7 +475,11 @@ def _host_allowed(host: str) -> bool:
     except Exception:  # noqa: BLE001
         pass
     # 配置的对外域名（兼容带 scheme / 端口 / 路径的输入，如 https://example.com:443）
-    domain = _normalize_domain_host(get_settings().get("domain") or "")
+    try:
+        domain_raw = get_settings().get("domain") or ""
+    except Exception:  # noqa: BLE001 — 配置损坏时无域名白名单
+        domain_raw = ""
+    domain = _normalize_domain_host(domain_raw)
     return bool(domain and (h == domain or h.endswith("." + domain)))
 
 
@@ -454,20 +497,70 @@ def _normalize_domain_host(domain: str) -> str:
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
-    """设置了 auth_token 时，所有 /api/* 请求都需要携带有效令牌。"""
+    """鉴权矩阵（阶段 2，门禁后强化）：
+
+    - 维护闸门：恢复期间非 /api/restore 的 /api/* 返回 503
+    - server + 非空 token：仅接受 X-Auth-Token（移除 query 旁路）
+    - server + 空 token / 损坏配置 / 非法 mode：所有 /api/* 返回 503
+    - local + 空 token：保持现有本机/局域网 Host 白名单行为
+    - 未知 mode 不得默认 local，视为损坏 503
+    """
     import secrets
-    token = (get_settings().get("auth_token") or "").strip()
-    if token and request.url.path.startswith("/api/"):
+
+    path = request.url.path
+    # 维护闸门：恢复期间拒绝非 restore API
+    if is_maintenance() and path.startswith("/api/") and path != "/api/restore":
+        return JSONResponse(status_code=503, content={"ok": False, "error": "service unavailable: maintenance"})
+
+    cfg: dict = {}
+    config_corrupted = False
+    try:
+        cfg = get_settings()
+    except Exception:  # noqa: BLE001 — 配置损坏 fail-closed
+        config_corrupted = True
+        cfg = {}
+    # 严格 mode 校验：未知 mode 视为损坏，不默认 local
+    raw_mode = cfg.get("mode") if cfg else None
+    if config_corrupted:
+        mode = None
+        token = ""
+    else:
+        # cfg 来自严格校验的 load，已保证合法；但防御性再检：非 str 或非法值视为损坏
+        if raw_mode is not None and (not isinstance(raw_mode, str) or raw_mode.strip().lower() not in ("server", "local")):
+            config_corrupted = True
+            mode = None
+            token = ""
+        else:
+            mode = (raw_mode or "local").strip().lower() if raw_mode is not None else "local"
+            # 若 raw_mode 为 ""（空字符串）已在上面视为损坏，不会到此
+            token = (cfg.get("auth_token") or "").strip() if cfg else ""
+            # 额外校验安全字段类型：非法类型视为损坏
+            for _k in ("auth_token", "host", "domain"):
+                _v = cfg.get(_k) if cfg else None
+                if _v is not None and not isinstance(_v, str):
+                    config_corrupted = True
+                    mode = None
+                    token = ""
+                    break
+
+    # 损坏配置：所有 /api/* 直接 503（fail-closed，不泄露细节）
+    if config_corrupted and path.startswith("/api/"):
+        return JSONResponse(status_code=503, content={"ok": False, "error": "service unavailable"})
+    # server 模式空 token：所有 /api/* 直接 503（不可被 Host/回环/域名/query 绕过）
+    if mode == "server" and not token and path.startswith("/api/"):
+        return JSONResponse(status_code=503, content={"ok": False, "error": "service unavailable: auth not configured"})
+    # 已配置 token：仅接受 X-Auth-Token 头（移除 query string 旁路）
+    if token and path.startswith("/api/"):
         provided = request.headers.get("X-Auth-Token") or ""
-        if not provided:
-            provided = request.query_params.get("token") or ""
         if not secrets.compare_digest(provided, token):
             return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+        return await call_next(request)
+    # 未配置 token：local 模式保持 Host 白名单防护（server 已在上面 503）
     if not token:
-        # 未鉴权时拒绝外部域名 Host（DNS rebinding 防护；local/server 访问不受影响）
-        host = request.headers.get("host") or ""
-        if host and not _host_allowed(host):
-            return JSONResponse(status_code=403, content={"ok": False, "error": "forbidden host"})
+        if mode == "local":
+            host = request.headers.get("host") or ""
+            if host and not _host_allowed(host):
+                return JSONResponse(status_code=403, content={"ok": False, "error": "forbidden host"})
     return await call_next(request)
 
 

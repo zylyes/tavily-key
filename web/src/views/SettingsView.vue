@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* SettingsView —— 设置：通用（开机自启/托盘行为）、部署、数据备份与恢复
-   对齐旧版 dashboard.html settings panel（loadSettings / saveSettings /
+   对齐旧版单文件面板（dashboard.html，v0.8.0 已移除）settings panel（loadSettings / saveSettings /
    saveGeneralSettings / backupData / restoreData） */
 import { computed, onMounted, reactive, ref, type Ref } from 'vue'
 import PageHeader from '@/components/PageHeader.vue'

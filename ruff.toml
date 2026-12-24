@@ -22,3 +22,4 @@ ignore = [
 [lint.per-file-ignores]
 # 测试文件允许宽松命名与断言风格
 "tests/**" = ["B", "SIM"]
+"app/backup.py" = ["F841"]

@@ -62,11 +62,13 @@ export function usePolling<T>(fn: () => Promise<T>, options: PollingOptions = {}
       data.value = await fn()
       error.value = null
     } catch (e) {
+      // 401 超时等鉴权失败会以 ApiError reject 抛至此处；统一收敛为 error 供 UI 展示
       error.value = e instanceof Error ? e : new Error(String(e))
     } finally {
       // busy 状态最短保持 minBusyMs，让刷新按钮有可感知的反馈
       const remain = minBusyMs - (performance.now() - started)
       if (remain > 0) await new Promise((r) => setTimeout(r, remain))
+      // 确保超时/失败后 inFlight/loading/refreshing/pendingManual 彻底清理，后续 refresh 可继续
       inFlight = false
       loading.value = false
       refreshing.value = false

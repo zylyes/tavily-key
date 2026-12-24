@@ -30,48 +30,56 @@
 
 ## 认证与访问控制
 
-所有 API 请求都会经过 `dashboard.py` 中的 `auth_middleware` 中间件。访问规则取决于是否配置了 `auth_token`：
+所有 API 请求都会经过 `dashboard.py` 中的 `auth_middleware` 中间件。访问规则取决于是否配置了 `auth_token` 与部署形态：
 
 | 场景 | 规则 |
 |---|---|
-| 已设置 `auth_token` | 所有 `/api/*` 请求必须携带有效令牌，通过 `X-Auth-Token` 请求头或 `token` 查询参数传递；校验失败返回 `401` |
-| 未设置 `auth_token` | 不校验令牌，但会校验 `Host` 头，拒绝带点的外部域名（防 DNS rebinding）；本机回环、局域网 IP、本机主机名与已配置的对外域名不受影响，违规请求返回 `403` |
+| 已设置 `auth_token` | 所有 `/api/*` 请求必须携带有效令牌，仅通过 `X-Auth-Token` 请求头传递（`query string ?token=` 已不再认证）；校验失败返回 `401` |
+| 未设置 `auth_token` 且 `mode=local` | 不校验令牌，但会校验 `Host` 头，拒绝带点的外部域名（防 DNS rebinding）；本机回环、局域网 IP、本机主机名与已配置的对外域名不受影响，违规请求返回 `403` |
+| `mode=server` 且未设置 `auth_token` 或 `config.json` 损坏 | fail-closed，所有 `/api/*` 直接返回 `503`（不会回退为无鉴权，Host/回环/域名/`?token=` 均不可绕过） |
 
 另外，`update.py` 中的下载/暂停/继续/取消/应用等变更类端点额外受 **本机回环限制**：未配置 `auth_token` 时，仅允许来自 `127.0.0.1`、`::1`、`localhost` 的请求，否则返回 `403`；已配置 `auth_token` 时按令牌鉴权。
 
-下图展示了请求的完整处理流程：
+下图展示了请求的完整处理流程（`?token=` 旁路已移除）：
 
 ```mermaid
 flowchart TD
     A[HTTP 请求 /api/*] --> B{auth_middleware}
-    B --> C{已配置 auth_token?}
-    C -- 是 --> D{校验令牌}
-    D -- 通过 --> E[放行到路由]
-    D -- 失败 --> F[401 unauthorized]
-    C -- 否 --> G{Host 白名单校验}
-    G -- 通过 --> H[放行到路由]
-    G -- 不通过 --> I[403 forbidden host]
-    E --> J[更新类变更端点?]
-    J -- 是 --> K{_local_only 校验}
-    K -- 本机回环或已有 token --> L[执行端点逻辑]
-    K -- 其他来源 --> M[403 local only]
-    J -- 否 --> L
+    B --> C{config 损坏?}
+    C -- 是 --> Z[503 service unavailable]
+    C -- 否 --> D{已配置 auth_token?}
+    D -- 是 --> E{校验 X-Auth-Token}
+    E -- 通过 --> F[放行到路由]
+    E -- 失败 --> G[401 unauthorized]
+    D -- 否 --> H{mode == server?}
+    H -- 是 --> Z
+    H -- 否 --> I{Host 白名单校验}
+    I -- 通过 --> F
+    I -- 不通过 --> J[403 forbidden host]
+    F --> K[更新类变更端点?]
+    K -- 是 --> L{_local_only 校验}
+    L -- 本机回环或已有 token --> M[执行端点逻辑]
+    L -- 其他来源 --> N[403 local only]
+    K -- 否 --> M
 ```
 
-代码中的中间件注册方式如下：
+核心实现节选（仅 `X-Auth-Token` 头，`?token=` 已移除；`server` 空 token 与损坏配置 fail-closed）：
 
 ```python
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
-    # 设置了 auth_token 时，所有 /api/* 请求都需要携带有效令牌
+    # server 空 token / 损坏配置：所有 /api/* 直接 503 fail-closed
+    if config_corrupted and path.startswith("/api/"):
+        return JSONResponse(status_code=503, content={"ok": False, "error": "service unavailable"})
+    if mode == "server" and not token and path.startswith("/api/"):
+        return JSONResponse(status_code=503, content={"ok": False, "error": "service unavailable: auth not configured"})
+    # 已配置 token：仅接受 X-Auth-Token 头
     if token and request.url.path.startswith("/api/"):
         provided = request.headers.get("X-Auth-Token") or ""
-        if not provided:
-            provided = request.query_params.get("token") or ""
         if not secrets.compare_digest(provided, token):
             return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
-    # 未鉴权时拒绝外部域名 Host（DNS rebinding 防护）
-    if not token:
+    # 未鉴权时仅 local 模式做 Host 白名单（server 已在上面 503）
+    if not token and mode == "local":
         host = request.headers.get("host") or ""
         if host and not _host_allowed(host):
             return JSONResponse(status_code=403, content={"ok": False, "error": "forbidden host"})
@@ -92,7 +100,7 @@ async def auth_middleware(request: Request, call_next):
 |---|---|---|---|---|
 | `/api/stats` | GET | 获取 Key 池统计：池概览、最近 50 条日志、聚合容量、异常列表 | 无 | 无 |
 | `/api/keys/add` | POST | 批量添加 Key | Body：`{"keys": ["..."]}` | 无 |
-| `/api/keys/remove` | POST | 按脱敏值删除 Key | Body：`{"masked": "tvly-...****"}` | 无 |
+| `/api/keys/remove` | POST | 删除 Key（支持完整 Key 或脱敏 Key；找不到返回失败） | Body：`{"masked": "tvly-...****"}` 或完整 `tvly-...` 明文；`matched==0` 时返回错误，不静默成功 | 无 |
 | `/api/keys/deactivate` | POST | 停用某个 Key | Body：`{"masked": "...", "reason": "manual"}`，`reason` 可选，默认 `"manual"` | 无 |
 | `/api/keys/activate` | POST | 重新启用某个 Key | Body：`{"masked": "..."}` | 无 |
 | `/api/keys/update` | POST | 更新 Key 的别名 / 分组 | Body：`{"masked": "...", "alias": "生产", "group_name": "prod"}`；`alias`/`group_name` 缺省或 `null` 表示不修改，空字符串表示清空 | 无 |
@@ -270,8 +278,8 @@ curl "http://localhost:8000/api/update/check?force=1"
 | `/api/settings` | POST | 更新设置（`validate_patch` 校验）；若含 `autostart` 会同步写入注册表；完成后清空 API 缓存 | Body：允许字段的子集（如 `auth_token`、`mcp_token`、`proxy_token`、`autostart`、`theme_mode` 等）；非法字段返回 `400` | 无 |
 | `/api/autostart` | GET | 查询开机自启状态与命令行 | 无 | 无 |
 | `/api/autostart` | POST | 设置开机自启 | Body：`{"enabled": true}`（布尔值，缺省为 `false`） | 无 |
-| `/api/backup` | POST | 打包 `data/` 关键文件为 zip 下载 | 无 | 无 |
-| `/api/restore` | POST | 从上传的备份 zip 恢复 `data/`；自动停止 MCP/代理子进程并释放 DB 连接 | Body：原始 zip 字节（`application/octet-stream`）；空请求返回 `400` | 无 |
+| `/api/backup` | POST | 打包 `data/` 关键文件为 zip 下载（`tavily_keys.db` 使用 SQLite 一致性快照，不再单独依赖 `db-wal`；默认不包含 `.tavily-secret.key`） | 无 | 无 |
+| `/api/restore` | POST | 从上传的备份 zip 恢复 `data/`；自动停止 MCP/代理子进程并释放 DB 连接（默认备份不含 Fernet 密钥，跨机器恢复已加密 Key 需单独安全迁移 `.tavily-secret.key`） | Body：原始 zip 字节（`application/octet-stream`）；空请求返回 `400` | 无 |
 
 ### 示例
 

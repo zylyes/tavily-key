@@ -23,6 +23,7 @@ import json
 import sqlite3
 import threading
 import time
+from pathlib import Path
 
 from key_pool import DB_PATH
 from logging_setup import get_logger
@@ -33,6 +34,86 @@ _log = get_logger("research_store")
 # 旧 JSON 文件路径（兼容迁移来源；data/ 下，与旧 mcp_server 常量一致）
 _LEGACY_KEYS_PATH = runtime_dir() / "research_keys.json"
 _LEGACY_TASKS_PATH = runtime_dir() / "research_tasks_cache.json"
+
+# Research 表必需列（供备份恢复严格校验与旧版迁移复用）
+_REQUIRED_RESEARCH_SCHEMA: dict[str, set[str]] = {
+    "research_keys": {"request_id", "masked", "params", "created_at"},
+    "research_tasks_cache": {"request_id", "status", "content", "error", "ts"},
+}
+
+
+def _ensure_research_columns(conn: sqlite3.Connection) -> None:
+    """补齐 research 表缺失列（旧版 DB 迁移，幂等）。"""
+    try:
+        cur = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        tables = {row[0] for row in cur.fetchall()}
+        if "research_keys" in tables:
+            cur = conn.execute("PRAGMA table_info(research_keys)")
+            cols = {row[1] for row in cur.fetchall()}
+            missing = _REQUIRED_RESEARCH_SCHEMA["research_keys"] - cols
+            col_defs = {
+                "request_id": "TEXT",
+                "masked": "TEXT NOT NULL",
+                "params": "TEXT NOT NULL DEFAULT '{}'",
+                "created_at": "REAL NOT NULL",
+            }
+            for col in missing:
+                try:
+                    conn.execute(f"ALTER TABLE research_keys ADD COLUMN {col} {col_defs.get(col, 'TEXT')}")
+                except sqlite3.OperationalError:
+                    pass
+        if "research_tasks_cache" in tables:
+            cur = conn.execute("PRAGMA table_info(research_tasks_cache)")
+            cols = {row[1] for row in cur.fetchall()}
+            missing = _REQUIRED_RESEARCH_SCHEMA["research_tasks_cache"] - cols
+            col_defs2 = {
+                "request_id": "TEXT",
+                "status": "TEXT NOT NULL",
+                "content": "TEXT NOT NULL DEFAULT ''",
+                "error": "TEXT NOT NULL DEFAULT ''",
+                "ts": "REAL NOT NULL",
+            }
+            for col in missing:
+                try:
+                    conn.execute(f"ALTER TABLE research_tasks_cache ADD COLUMN {col} {col_defs2.get(col, 'TEXT')}")
+                except sqlite3.OperationalError:
+                    pass
+        conn.commit()
+    except Exception:
+        pass
+
+
+def ensure_research_schema(db_path: str | Path) -> None:
+    """供 backup.restore_from 在 staging 上对旧版备份做显式迁移（保留 research 数据）。"""
+    p = Path(db_path)
+    conn = sqlite3.connect(str(p))
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS research_keys (
+                request_id TEXT PRIMARY KEY,
+                masked TEXT NOT NULL,
+                params TEXT NOT NULL DEFAULT '{}',
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS research_tasks_cache (
+                request_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                ts REAL NOT NULL
+            )
+            """
+        )
+        conn.commit()
+        _ensure_research_columns(conn)
+    finally:
+        conn.close()
 
 # 终态状态（与 mcp_server 看板语义一致；迁移/落库只保留终态任务）
 _TERMINAL_STATUSES = ("completed", "failed", "error", "cancelled")
@@ -114,6 +195,8 @@ class ResearchStore:
                 """
             )
             conn.commit()
+            # 旧版备份可能缺列，补齐关键列（幂等）
+            _ensure_research_columns(conn)
         finally:
             conn.close()
 

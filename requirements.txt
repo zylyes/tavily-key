@@ -9,3 +9,5 @@ httpx>=0.27.0
 # webview.start() 是 6.x 行为（本项目已依赖）
 pywebview>=6.0
 cryptography>=42.0.0
+# 端口自检：psutil.net_connections 进程内定位监听 PID（替代反复 spawn netstat）
+psutil>=5.9

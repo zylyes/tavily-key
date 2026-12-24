@@ -139,6 +139,7 @@ if errorlevel 1 (
   echo If it says out\dist\Tavily is locked by another process,
   echo close the running Tavily app first, then run this script again.
   echo.
+  set "BUILD_FAILED=1"
   goto :restore_data
 )
 
@@ -184,6 +185,7 @@ if exist "%DATA_BACKUP%" (
   if not exist "%APP_DIR%" mkdir "%APP_DIR%"
   move "%DATA_BACKUP%" "%APP_DIR%\data" >nul 2>nul
 )
+if defined BUILD_FAILED goto :fail
 goto :end
 
 :end

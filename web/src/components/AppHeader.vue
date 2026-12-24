@@ -28,7 +28,7 @@ function onMin(): void { if (!needWebview()) winMinimize() }
 function onMax(): void { if (!needWebview()) winToggleMaximize() }
 function onClose(): void { if (!needWebview()) winClose() }
 
-// ── 拖动 / 双击最大化（对齐旧版 dashboard.html 1186–1196 行） ──
+// ── 拖动 / 双击最大化（对齐旧版单文件面板的对应实现） ──
 let lastDown = 0
 function onMousedown(e: MouseEvent): void {
   if (!isWebview.value) return

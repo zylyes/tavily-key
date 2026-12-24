@@ -3,7 +3,7 @@
    KeysView —— API Key 列表（默认首页）
    概览带（聚合指标 + 异常警告）/ 筛选 + Key 表格 / 行内操作 /
    批量操作 / 添加 Key；usePolling(getStats, 5s) 驱动。
-   功能对齐旧版 docs/archive/dashboard-legacy.html panel-keys。
+   功能对齐旧版单文件面板（dashboard.html，v0.8.0 已移除）panel-keys。
    ═══════════════════════════════════════════════════════════════ */
 import { computed, reactive, ref, watch, watchEffect } from 'vue'
 import PageHeader from '@/components/PageHeader.vue'

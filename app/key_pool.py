@@ -384,9 +384,11 @@ class KeyPool:
         ).fetchone()
         if exists:
             raise ValueError(f"Key {masked} already exists")
+        # 加密后端不可用时 encrypt_text 抛出异常，拒绝明文写入
+        enc = encrypt_text(key)
         conn.execute(
             "INSERT INTO api_keys (key, masked, added_at) VALUES (?,?,?)",
-            (encrypt_text(key), masked, now),
+            (enc, masked, now),
         )
         conn.commit()
         self._invalidate_caches()
@@ -396,35 +398,78 @@ class KeyPool:
         added = 0
         conn = self._get_conn()
         now = time.time()
-        for k in keys:
-            k = k.strip()
-            if not k:
-                continue
-            masked = _mask(k)
-            # 同上：加密后 key 主键不可靠，按 masked 判断重复
-            exists = conn.execute(
-                "SELECT 1 FROM api_keys WHERE masked=?", (masked,)
-            ).fetchone()
-            if exists:
-                continue
-            conn.execute(
-                "INSERT INTO api_keys (key, masked, added_at) VALUES (?,?,?)",
-                (encrypt_text(k), masked, now),
-            )
-            added += 1
-        conn.commit()
+        try:
+            for k in keys:
+                k = k.strip()
+                if not k:
+                    continue
+                masked = _mask(k)
+                # 同上：加密后 key 主键不可靠，按 masked 判断重复
+                exists = conn.execute(
+                    "SELECT 1 FROM api_keys WHERE masked=?", (masked,)
+                ).fetchone()
+                if exists:
+                    continue
+                enc = encrypt_text(k)
+                conn.execute(
+                    "INSERT INTO api_keys (key, masked, added_at) VALUES (?,?,?)",
+                    (enc, masked, now),
+                )
+                added += 1
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         if added:
             self._invalidate_caches()
         return added
 
-    def remove_key(self, masked_or_key: str):
+    def remove_key(self, masked_or_key: str) -> int:
+        """删除 Key：先尝试 masked 精确删除，找不到再按明文解密扫描。
+
+        这样完整 Key 即使包含 `****` 也能被正确删除（先按 masked 试删，
+        0 行再走明文扫描）。返回实际删除行数。
+        """
         conn = self._get_conn()
-        if "****" in masked_or_key:
-            conn.execute("DELETE FROM api_keys WHERE masked = ?", (masked_or_key,))
-        else:
-            conn.execute("DELETE FROM api_keys WHERE key = ?", (masked_or_key,))
+        # 先尝试 masked 精确匹配
+        try:
+            cur = conn.execute("DELETE FROM api_keys WHERE masked = ?", (masked_or_key,))
+            if cur.rowcount > 0:
+                conn.commit()
+                self._invalidate_caches()
+                return cur.rowcount
+            # 0 行：回滚该空事务，再走明文扫描
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        # 明文扫描：遍历解密定位 masked（兼容旧明文与加密存储）
+        rows = conn.execute("SELECT key, masked FROM api_keys").fetchall()
+        target_masked: str | None = None
+        for row in rows:
+            stored = row["key"]
+            try:
+                plain = decrypt_text(stored)
+            except Exception:  # noqa: BLE001
+                plain = stored
+            if plain == masked_or_key:
+                target_masked = row["masked"]
+                break
+        if target_masked is None:
+            return 0
+        cur2 = conn.execute("DELETE FROM api_keys WHERE masked = ?", (target_masked,))
         conn.commit()
         self._invalidate_caches()
+        return cur2.rowcount
 
     def deactivate_key(self, masked: str, reason: str = ""):
         conn = self._get_conn()

@@ -1,6 +1,9 @@
 import { reactive, readonly } from 'vue'
 import {
+  ApiError,
   getAuthToken,
+  __getLastProbeErrorForTest,
+  notifyAuthFailed,
   notifyAuthResolved,
   onUnauthorized,
   probeToken,
@@ -44,6 +47,8 @@ export function useAuth() {
   /**
    * 提交令牌：先探测后端是否接受，成功才持久化并放行挂起请求。
    * 返回是否成功；失败时 state.error 有提示。
+   * 失败分支会主动拒绝当前 401 等待队列并清理定时器，避免挂起请求等满 30 秒。
+   * 成功分支仍放行并重试全部请求。
    */
   async function login(candidate: string): Promise<boolean> {
     const token = candidate.trim()
@@ -51,9 +56,34 @@ export function useAuth() {
     state.busy = true
     state.error = ''
     try {
-      const ok = await probeToken(token)
+      let ok: boolean
+      try {
+        ok = await probeToken(token)
+      } catch (e) {
+        if (e instanceof ApiError) {
+          if (e.status === 503) {
+            state.error = '服务不可用：未配置访问令牌或配置损坏，请联系管理员'
+          } else if (e.status >= 500) {
+            state.error = `服务异常（${e.status}）：${e.message || '请稍后重试'}`
+          } else {
+            state.error = e.message || '令牌无效或无法连接服务，请重试'
+          }
+        } else {
+          state.error = e instanceof Error ? e.message : '令牌无效或无法连接服务，请重试'
+        }
+        notifyAuthFailed(state.error)
+        return false
+      }
       if (!ok) {
-        state.error = '令牌无效或无法连接服务，请重试'
+        const last = __getLastProbeErrorForTest()
+        if (last && last.status === 503) {
+          state.error = '服务不可用：未配置访问令牌或配置损坏，请联系管理员'
+        } else if (last && last.status >= 500) {
+          state.error = `服务异常（${last.status}）：${last.message || '请稍后重试'}`
+        } else {
+          state.error = '令牌无效或无法连接服务，请重试'
+        }
+        notifyAuthFailed(state.error)
         return false
       }
       setAuthToken(token)
@@ -76,4 +106,17 @@ export function useAuth() {
     login,
     logout,
   }
+}
+
+// ── 测试专用 ──
+export function __resetAuthForTest(): void {
+  state.required = false
+  state.error = ''
+  state.busy = false
+}
+export function __resetAuthInitForTest(): void {
+  initialized = false
+}
+export function __getAuthForTest(): { required: boolean; error: string; busy: boolean; initialized: boolean } {
+  return { required: state.required, error: state.error, busy: state.busy, initialized }
 }

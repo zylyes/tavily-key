@@ -8,13 +8,20 @@ App settings — config.json persistence.
 from __future__ import annotations
 
 import json
+import os
 import socket
 import threading
 import time
+import uuid
+from pathlib import Path
 
 from paths import runtime_dir
 
 CONFIG_PATH = runtime_dir() / "config.json"
+
+
+def _is_posix() -> bool:
+    return os.name != "nt"
 
 # mode: "server" = Linux 服务器通过域名对外提供服务
 #       "local"  = Windows 本地/局域网提供服务
@@ -96,46 +103,460 @@ MODE_DEFAULTS: dict = {
 
 _lock = threading.Lock()
 _cache: dict | None = None
+_cache_fp: tuple | None = None
+_cache_lock = threading.Lock()
+_STALE_LOCK_THRESHOLD = 10.0  # 秒：锁超过此时长且 owner PID 已不存在视为僵死，可回收
+_initialized_paths: set[str] = set()  # 已成功加载/创建过的 CONFIG_PATH（区分首次初始化与运行中删除）
+_acquired_nonces: dict[str, str] = {}
+_acquired_nonces_lock = threading.Lock()
 
 
-def load() -> dict:
-    """从 config.json 读取设置，缺失项使用默认值；首次运行自动生成默认配置。"""
-    cfg = dict(DEFAULTS)
-    if CONFIG_PATH.exists():
+def _config_lock_path() -> Path:
+    return Path(CONFIG_PATH).with_name(Path(CONFIG_PATH).name + ".lock")
+
+
+def _pid_alive(pid: int) -> bool:
+    """检查 PID 是否存活（跨平台，Windows 上兼容无效 PID 的 WinError 87）。"""
+    if pid <= 0:
+        return False
+    try:
+        import psutil  # type: ignore
+
+        return psutil.pid_exists(pid)  # type: ignore[no-redef]
+    except ImportError:
+        pass
+    if os.name == "nt":
         try:
-            # utf-8-sig：兼容带 BOM 的 UTF-8（某些编辑器/工具会写 BOM，
-            # 若按纯 utf-8 解析 json 会抛异常导致整份配置静默回退默认值）
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
-            for k in DEFAULTS:
-                if k in data:
-                    cfg[k] = data[k]
+            import ctypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if handle:
+                ctypes.windll.kernel32.CloseHandle(handle)
+                return True
+            err = ctypes.windll.kernel32.GetLastError()
+            if err == 5:  # ACCESS_DENIED -> 进程存在但无权限
+                return True
+            if err == 87:  # ERROR_INVALID_PARAMETER -> 无效 PID
+                return False
+            return False
         except Exception:
             pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as e:
+        if getattr(e, "winerror", None) == 87:
+            return False
+        return getattr(e, "errno", None) != 22
     else:
-        # 首次运行：写入默认配置，便于用户直接查看/编辑
+        return True
+
+
+def _is_stale_lock(lock_path: Path) -> bool:
+    """判断锁是否僵死：超过阈值且 owner PID 已不存在。"""
+    try:
+        st = lock_path.stat()
+        age = time.time() - st.st_mtime
+        if age < _STALE_LOCK_THRESHOLD:
+            return False
         try:
-            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-            CONFIG_PATH.write_text(
-                json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            content = lock_path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
+        except OSError:
+            return False
+        if not content:
+            return age > _STALE_LOCK_THRESHOLD * 2
+        pid_str = content[0].strip()
+        try:
+            pid = int(pid_str)
+        except ValueError:
+            pid = None
+        ts = None
+        if len(content) >= 2:
+            try:
+                ts = float(content[1].strip())
+            except ValueError:
+                ts = None
+        if ts is not None and (time.time() - ts) < _STALE_LOCK_THRESHOLD:
+            return False
+        if pid is not None:
+            return not _pid_alive(pid)
+        return age > _STALE_LOCK_THRESHOLD * 2
+    except OSError:
+        return False
+    except Exception:
+        return False
+
+
+def _stat_fingerprint(p: Path) -> tuple | None:
+    """文件指纹：(mtime_ns, size, inode)。不存在或不可读返回 None。"""
+    try:
+        st = p.stat()
+        return (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+    except OSError:
+        return None
+
+
+def _quarantine_stale_lock(lock_path: Path) -> None:
+    """原子隔离僵死锁：rename 到唯一 quarantine 路径后清理，避免 TOCTOU 误删活动锁。"""
+    quarantine = lock_path.with_name(f"{lock_path.name}.quarantine.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    try:
+        lock_path.rename(quarantine)
+        try:
+            quarantine.unlink(missing_ok=True)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def _acquire_config_lock(timeout: float = 5.0):
+    lock_path = _config_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    while True:
+        nonce = uuid.uuid4().hex
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            try:
+                os.write(fd, f"{os.getpid()}\n{time.time()}\n{nonce}\n".encode())
+            except OSError:
+                pass
+            with _acquired_nonces_lock:
+                _acquired_nonces[str(lock_path)] = nonce
+            try:
+                fh = os.fdopen(fd, "w")
+            except Exception:
+                os.close(fd)
+                with _acquired_nonces_lock:
+                    _acquired_nonces.pop(str(lock_path), None)
+                raise
+            try:
+                fh._lock_nonce = nonce  # type: ignore[attr-defined]
+                fh._lock_path = lock_path  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            return fh
+        except FileExistsError:
+            if _is_stale_lock(lock_path):
+                _quarantine_stale_lock(lock_path)
+                continue
+            if time.monotonic() - start >= timeout:
+                raise TimeoutError(f"Timeout acquiring config lock {lock_path}") from None
+            time.sleep(0.02)
+            continue
+        except OSError:
+            if lock_path.exists() and _is_stale_lock(lock_path):
+                _quarantine_stale_lock(lock_path)
+                continue
+            if time.monotonic() - start >= timeout:
+                raise TimeoutError(f"Timeout acquiring config lock {lock_path}") from None
+            time.sleep(0.02)
+            continue
+
+
+def _release_config_lock(lf) -> None:
+    if lf is None:
+        return
+    lock_path = _config_lock_path()
+    expected_nonce = None
+    try:
+        expected_nonce = getattr(lf, "_lock_nonce", None)  # type: ignore[no-redef]
+    except Exception:
+        expected_nonce = None
+    if expected_nonce is None:
+        with _acquired_nonces_lock:
+            expected_nonce = _acquired_nonces.pop(str(lock_path), None)
+    else:
+        with _acquired_nonces_lock:
+            _acquired_nonces.pop(str(lock_path), None)
+    try:
+        try:
+            lf.close()
         except Exception:
             pass
+    finally:
+        try:
+            if lock_path.exists():
+                try:
+                    content = lock_path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
+                    nonce_in_file = content[2].strip() if len(content) >= 3 else None
+                    if expected_nonce is not None and nonce_in_file is not None:
+                        if nonce_in_file == expected_nonce:
+                            lock_path.unlink(missing_ok=True)
+                    elif expected_nonce is None:
+                        # 无 owner nonce 不得按 PID 误删（防 TOCTOU）
+                        pass
+                    else:
+                        # 期望 nonce 存在但文件无 nonce（旧格式）→ 不删除
+                        pass
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+
+def _atomic_write_config(cfg: dict) -> None:
+    """原子写入 config.json：临时文件 + flush/fsync + 强制 0600 + 校验 + 原子替换 + 目录 fsync。"""
+    tmp = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    text = json.dumps(cfg, ensure_ascii=False, indent=2)
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        if _is_posix():
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError as e:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise RuntimeError(f"failed to set config file permissions: {e}") from e
+            try:
+                mode = tmp.stat().st_mode & 0o777
+                if mode & 0o077 != 0:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise RuntimeError(f"config file permissions not restrictive enough: {oct(mode)} expected 0o600")
+            except OSError as e:
+                if isinstance(e, RuntimeError):
+                    raise
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise RuntimeError(f"failed to verify config file permissions: {e}") from e
+        else:
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError as e:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise RuntimeError(f"failed to set config file permissions: {e}") from e
+        try:
+            tmp.replace(CONFIG_PATH)
+        except OSError as e:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RuntimeError(f"failed to atomically replace config file: {e}") from e
+        try:
+            if _is_posix():
+                dir_fd = os.open(str(CONFIG_PATH.parent), os.O_DIRECTORY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+        except OSError:
+            pass
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def validate_config_payload(raw: dict) -> None:
+    """严格校验 config.json 的 schema（可复用，供 backup 恢复校验）。
+
+    - 允许缺省字段（由 DEFAULTS 补齐）
+    - 未知字段忽略
+    - 已存在字段必须类型正确，枚举值合法
+    - mode 若存在必须为非空字符串且∈{server,local}，否则视为损坏
+    - auth_token/host/domain 等安全字符串字段若存在必须为 str
+    非法抛 ValueError。
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("config must be a JSON object")
+    for k, v in raw.items():
+        if k not in DEFAULTS:
+            continue
+        if k == "mode":
+            if not isinstance(v, str):
+                raise ValueError("mode must be a string")
+            nv = v.strip()
+            if nv not in ("server", "local"):
+                raise ValueError("mode must be server or local")
+            if not nv:
+                raise ValueError("mode must be server or local")
+        elif k in _STR_FIELDS:
+            if not isinstance(v, str):
+                raise ValueError(f"{k} must be a string")
+            # 枚举校验（字符串字段中的枚举）
+            if k == "mcp_transport" and v not in ("stdio", "sse", "streamable-http"):
+                raise ValueError("mcp_transport must be stdio, sse or streamable-http")
+            if k == "theme_mode" and v not in ("system", "light", "dark"):
+                raise ValueError("theme_mode must be system, light or dark")
+            if k == "update_check_interval_unit" and v not in ("hour", "day", "week", "month"):
+                raise ValueError("update_check_interval_unit must be hour, day, week or month")
+        elif k in _INT_FIELDS:
+            if isinstance(v, bool):
+                raise ValueError(f"{k} must be an integer")
+            if not isinstance(v, int):
+                raise ValueError(f"{k} must be an integer")
+            if not (0 <= v <= 65535):
+                raise ValueError(f"{k} must be in range 0-65535")
+            if k == "update_check_interval_hours" and not (0 <= v <= 8760):
+                raise ValueError("update_check_interval_hours must be in range 0-8760")
+        elif k in _LARGE_INT_FIELDS:
+            if isinstance(v, bool):
+                raise ValueError(f"{k} must be an integer")
+            if not isinstance(v, int):
+                raise ValueError(f"{k} must be an integer")
+            if not (0 <= v <= 512 * 1024 * 1024):
+                raise ValueError(f"{k} must be in range 0-536870912")
+        elif k in _BOOL_FIELDS:
+            if not isinstance(v, bool):
+                raise ValueError(f"{k} must be a boolean")
+        elif k in _DICT_FIELDS:
+            if not isinstance(v, dict):
+                raise ValueError(f"{k} must be a JSON object")
+        elif k in _FLOAT_FIELDS:
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(f"{k} must be a number")
+        else:
+            # 残余字段（如 key_strategy）按 DEFAULTS 类型校验
+            expected = DEFAULTS[k]
+            if isinstance(expected, str):
+                if not isinstance(v, str):
+                    raise ValueError(f"{k} must be a string")
+                if k == "key_strategy" and v not in ("round-robin", "least-used"):
+                    # 允许任意字符串？严格校验枚举
+                    raise ValueError("key_strategy must be round-robin or least-used")
+            elif isinstance(expected, bool):
+                if not isinstance(v, bool):
+                    raise ValueError(f"{k} must be a boolean")
+            elif isinstance(expected, int):
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise ValueError(f"{k} must be an integer")
+            elif isinstance(expected, float):
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise ValueError(f"{k} must be a number")
+            elif isinstance(expected, dict):
+                if not isinstance(v, dict):
+                    raise ValueError(f"{k} must be a JSON object")
+
+
+def _load_inner() -> dict:
+    """内部加载（不加跨进程锁，供 save 持锁时调用）。"""
+    cfg = dict(DEFAULTS)
+    key = str(CONFIG_PATH)
+    if not CONFIG_PATH.exists():
+        if key in _initialized_paths or _cache is not None:
+            raise RuntimeError("config.json missing: fail-closed (file deleted while running)")
+        try:
+            _atomic_write_config(cfg)
+        except RuntimeError:
+            raise
+        except Exception as e:
+            raise RuntimeError(f"failed to create default config.json: {e}") from e
+        if not CONFIG_PATH.exists():
+            raise RuntimeError("config.json missing after creation attempt: fail-closed")
+        if _is_posix():
+            try:
+                mode = CONFIG_PATH.stat().st_mode & 0o777
+                if mode & 0o077 != 0:
+                    raise RuntimeError(f"config.json permissions not restrictive after creation: {oct(mode)}")
+            except OSError as e:
+                if isinstance(e, RuntimeError):
+                    raise
+                raise RuntimeError(f"failed to verify config.json permissions after creation: {e}") from e
+        _initialized_paths.add(key)
+        return cfg
+    # 文件存在：POSIX 权限校验（group/other 不得有读写）
+    if _is_posix():
+        try:
+            mode = CONFIG_PATH.stat().st_mode & 0o777
+            if mode & 0o077 != 0:
+                raise RuntimeError(f"config.json permissions too open: {oct(mode)}; expected 0o600")
+        except OSError as e:
+            if isinstance(e, RuntimeError):
+                raise
+            raise RuntimeError(f"config.json unreadable or permission check failed: {e}") from e
+    try:
+        # utf-8-sig：兼容带 BOM 的 UTF-8
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("config.json must be a JSON object")
+        # 严格校验：合法 JSON 但非法 schema 视为损坏 fail-closed
+        validate_config_payload(data)
+        for k in DEFAULTS:
+            if k in data:
+                cfg[k] = data[k]
+    except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError) as e:
+        raise RuntimeError(f"config.json corrupted or unreadable: {e}") from e
+    _initialized_paths.add(str(CONFIG_PATH))
     return cfg
 
 
+def load() -> dict:
+    """从 config.json 读取设置，缺失项使用默认值；首次运行自动生成默认配置。
+
+    区分「文件不存在」与「损坏/不可读」：
+    - 不存在：生成默认配置并原子写入，返回默认值；
+    - 损坏/不可读（JSON 非法、非对象、权限错误等）：抛出 RuntimeError
+      fail-closed，不回退为 auth_token 为空的默认值，避免服务器空鉴权暴露。
+    只有明确的首次初始化且默认配置成功落盘后才可返回默认；运行中删除/创建失败 抛 RuntimeError。
+    """
+    return _load_inner()
+
+
 def get_settings() -> dict:
-    """返回缓存的设置（进程内）。"""
-    global _cache
-    if _cache is None:
-        _cache = load()
-    return dict(_cache)
+    """返回缓存的设置（进程内），每次检查文件指纹，变更后严格 reload。
+
+    指纹含 mtime_ns/size/inode，外部截断/替换立即 fail-closed。
+    避免不必要全局锁，仅用细粒度 _cache_lock。
+    """
+    global _cache, _cache_fp
+    with _cache_lock:
+        fp = _stat_fingerprint(CONFIG_PATH)
+        if fp is None and _cache is not None:
+            raise RuntimeError("config.json missing: fail-closed (file deleted)")
+        if _cache is None or fp != _cache_fp:
+            # 指纹变化或首次加载：严格 reload
+            # 若文件在检查期间被截断/损坏，_load_inner 会抛 RuntimeError
+            new_cache = _load_inner()
+            # _load_inner 在文件不存在时已创建默认文件，需重算指纹
+            new_fp = _stat_fingerprint(CONFIG_PATH)
+            if new_fp is None:
+                raise RuntimeError("config.json missing after reload: fail-closed")
+            _cache = new_cache
+            _cache_fp = new_fp if new_fp is not None else fp
+            _initialized_paths.add(str(CONFIG_PATH))
+            # 同步刷新热刷新指纹，避免 get_settings_fresh 重复 reload
+            global _fresh_fp, _fresh_ts
+            _fresh_fp = _cache_fp
+            _fresh_ts = time.monotonic()
+        return dict(_cache)
 
 
 def reload() -> dict:
-    """重新从磁盘加载设置。"""
-    global _cache
-    _cache = load()
-    return dict(_cache)
+    """重新从磁盘加载设置。损坏配置抛出 RuntimeError。"""
+    global _cache, _cache_fp, _fresh_fp, _fresh_ts
+    with _cache_lock:
+        _cache = _load_inner()
+        _cache_fp = _stat_fingerprint(CONFIG_PATH)
+        if _cache_fp is None:
+            raise RuntimeError("config.json missing after reload: fail-closed")
+        _fresh_fp = _cache_fp
+        _fresh_ts = time.monotonic()
+        _initialized_paths.add(str(CONFIG_PATH))
+        return dict(_cache)
 
 
 # 面向长驻子进程（MCP / 搜索代理）的热刷新状态：TTL 内 stat 一次 config.json，
@@ -151,7 +572,7 @@ def get_settings_fresh(ttl: float = 1.0) -> dict:
 
     settings.get_settings() 是进程内缓存，长驻子进程（MCP / 搜索代理）启动后
     不会感知 config.json 的外部修改（如面板设置/生成密钥）。本函数用文件
-    mtime+size 作指纹，只有文件确实变化才重读磁盘，TTL 兜底避免频繁 stat。
+    mtime+size+inode 作指纹，只有文件确实变化才重读磁盘，TTL 兜底避免频繁 stat。
     """
     global _fresh_ts, _fresh_fp
     with _fresh_lock:
@@ -159,29 +580,60 @@ def get_settings_fresh(ttl: float = 1.0) -> dict:
         if now - _fresh_ts >= ttl:
             _fresh_ts = now
             try:
-                st = CONFIG_PATH.stat() if CONFIG_PATH.exists() else None
-                fp = (st.st_mtime, st.st_size) if st is not None else None
+                fp = _stat_fingerprint(CONFIG_PATH) if CONFIG_PATH.exists() else None
             except OSError:
                 fp = None
             if fp != _fresh_fp:
                 _fresh_fp = fp
-                reload()
+                # 触发 get_settings 的指纹检查（会严格 reload）
+                # 直接调用 reload 以保持原语义（ttl 外才检查）
+                try:
+                    reload()
+                except RuntimeError:
+                    raise
     return get_settings()
 
 
 def save(patch: dict) -> dict:
-    """合并保存设置项，返回更新后的完整设置。"""
+    """合并保存设置项，返回更新后的完整设置。
+
+    采用跨进程锁、临时文件、flush/fsync、强制 0600、原子替换和失败清理，
+    避免并发进程覆盖与半写文件。
+
+    若现有配置损坏（load 抛 RuntimeError），拒绝保存并保留原损坏文件
+    （不能以 DEFAULTS 重置为 local+空 token 静默修复）；仅当文件不存在
+    时允许以 DEFAULTS 为基线创建。
+    """
     global _cache
     with _lock:
-        cfg = load()
-        for k, v in patch.items():
-            if k in DEFAULTS:
-                cfg[k] = v
-        CONFIG_PATH.write_text(
-            json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        _cache = cfg
-    return dict(cfg)
+        lf = None
+        try:
+            lf = _acquire_config_lock(timeout=5.0)
+            # 读取现有配置：损坏时拒绝保存，保留原文件
+            if not CONFIG_PATH.exists():
+                cfg = dict(DEFAULTS)
+            else:
+                try:
+                    cfg = load()
+                except RuntimeError as e:
+                    raise RuntimeError(f"config.json corrupted, refusing to overwrite: {e}") from e
+            for k, v in patch.items():
+                if k in DEFAULTS:
+                    cfg[k] = v
+            _atomic_write_config(cfg)
+            with _cache_lock:
+                _cache = cfg
+                _cache_fp = _stat_fingerprint(CONFIG_PATH)
+                if _cache_fp is None:
+                    raise RuntimeError("config.json missing after save: fail-closed")
+            # 同步刷新热刷新指纹
+            global _fresh_fp, _fresh_ts
+            _fresh_fp = _cache_fp
+            _fresh_ts = time.monotonic()
+            _initialized_paths.add(str(CONFIG_PATH))
+            return dict(cfg)
+        finally:
+            _release_config_lock(lf)
 
 
 _INT_FIELDS = ("port", "mcp_port", "rate_limit_rpm", "usage_cache_ttl", "log_retention_days", "notify_interval_minutes", "proxy_port", "log_backup_count", "auto_backup_interval_days", "auto_backup_keep", "update_check_interval_hours", "usage_auto_sync_hours")
@@ -196,6 +648,7 @@ _STR_FIELDS = (
     "mode", "domain", "host", "auth_token", "theme_mode",
     "mcp_transport", "mcp_host", "mcp_token", "mcp_human_id", "mcp_project_id",
     "notify_webhook", "proxy_host", "proxy_token", "update_repo", "update_check_interval_unit",
+    "key_strategy",
 )
 # 以 JSON 对象存储的字段：接受 dict 或 JSON 字符串
 _DICT_FIELDS = ("anomaly_thresholds", "mcp_default_parameters", "cache_ttls", "endpoint_rpm", "project_budgets")
